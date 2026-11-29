@@ -49,6 +49,7 @@ from .catalog import (
     SourceUnavailableError,
     discover_source_albums,
     get_exact_music_provider,
+    is_removed_provider,
     load_book_timeline,
     parse_book_id,
     timeline_to_audiobook,
@@ -755,11 +756,15 @@ class AlbumAudiobooksProvider(MusicProvider):
         )
 
     def _expected_sources_ready(self) -> bool:
-        """Return whether the persisted and configured source instances are available."""
+        """Return whether the persisted and configured source instances are available or removed."""
         expected = set(self._state.known_source_instances())
         if source_provider := self._source_binding(CONF_SOURCE_PROVIDER):
             expected.add(source_provider)
-        return all(get_exact_music_provider(self.mass, inst) is not None for inst in expected)
+        return all(
+            get_exact_music_provider(self.mass, inst) is not None
+            or is_removed_provider(self.mass, inst)
+            for inst in expected
+        )
 
     def _arm_retry(self, baseline: frozenset[str]) -> None:
         if not self._retry_armed:

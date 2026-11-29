@@ -911,6 +911,47 @@ async def test_permanent_discovery_failures_do_not_hold_back_deletions(
     assert healthy.run_state.incomplete_media_types == set()
 
 
+async def test_removed_source_no_longer_holds_back_deletions(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A source whose configuration was deleted is gone for good; a configured one is awaited."""
+    world = _world(tmp_path)
+    mass = world.mass
+    _add_playlist(world, "1", "Hörbücher", "pl-1")
+    old_book = _add_album(world, "alb", "Die Känguru-Chroniken", [60])
+    provider = await _create_provider(world)
+    first = await mass.music.run_sync(provider)
+    # Progress makes Tidal a known source of the instance.
+    await _played(provider, old_book, 30, first.items[0])
+
+    # Deleting and adding the Tidal account again gives it a new instance id. The playlist still
+    # holds the entry of the deleted account next to one of the new account.
+    mass.remove_provider(TIDAL)
+    tidal_b = FakeUpstreamProvider(mass, "tidal--b", "tidal")
+    mass.register_provider(tidal_b)
+    new_book = _add_album(world, "zwei", "Qualityland", [60], source=tidal_b)
+
+    synced = await mass.music.run_sync(provider)
+    assert [item.item_id for item in synced.items] == [new_book]
+    assert synced.skipped == []
+    assert synced.run_state.incomplete_media_types == set()
+    assert any(
+        record.levelname == "WARNING" and TIDAL in record.getMessage() for record in caplog.records
+    )
+    assert _state_file(world, provider)["books"][old_book]["true_position_ms"] == 30_000
+
+    # After a reconfigure the removed source is not waited for, so the sync is planned at once.
+    await _unload(world, provider)
+    provider = await _create_provider(world, album_uris="tidal--b://album/zwei")
+    _only_timer(world)
+
+    # A source that is configured but not loaded, such as a disabled one, is still awaited.
+    mass.unregister_provider("tidal--b")
+    deferred = await mass.music.run_sync(provider)
+    assert deferred.run_state.incomplete_media_types == {MediaType.AUDIOBOOK}
+    await _unload(world, provider)
+
+
 async def test_source_loaded_during_deferred_sync_triggers_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -32,7 +32,7 @@ from music_assistant_models.media_items import (
     UniqueList,
 )
 
-from music_assistant.constants import PlaylistPlayableItem
+from music_assistant.constants import CONF_PROVIDERS, PlaylistPlayableItem
 from music_assistant.helpers.uri import parse_uri
 
 from .constants import BOOK_ID_SEPARATOR, DOMAIN
@@ -202,6 +202,23 @@ async def parse_album_uri_list(mass: MusicAssistant, raw: str) -> list[tuple[str
             raise ValueError(f"Album URI cannot reference {DOMAIN}: {entry!r}")
         parsed.append((provider_id, item_id))
     return parsed
+
+
+def is_removed_provider(mass: MusicAssistant, instance_or_domain: str) -> bool:
+    """
+    Return whether no provider configuration exists for an instance ID or domain any more.
+
+    ``ConfigController.remove_provider_config`` deletes ``providers/<instance_id>`` before it
+    unloads the provider, so a deleted source never comes back. A disabled, failed or still
+    loading provider keeps its configuration and only counts as offline.
+
+    :param mass: Music Assistant core instance.
+    :param instance_or_domain: Exact provider instance ID, or a domain from a share URI.
+    """
+    configs = mass.config.get(CONF_PROVIDERS, {})
+    return instance_or_domain not in configs and not any(
+        config["domain"] == instance_or_domain for config in configs.values()
+    )
 
 
 def get_exact_music_provider(mass: MusicAssistant, instance_id: str) -> MusicProvider | None:
@@ -603,7 +620,12 @@ async def _get_item_guarded[ItemT](
     if _is_self_provider(ctx.mass, provider_id):
         return None
     if provider_id != "library" and not _is_provider_available(ctx.mass, provider_id):
-        ctx.deferred_reasons.append(f"source provider {provider_id!r} is unavailable")
+        if is_removed_provider(ctx.mass, provider_id):
+            ctx.skipped_items.append(
+                (error_uri, MediaNotFoundError(f"source provider {provider_id!r} was removed"))
+            )
+        else:
+            ctx.deferred_reasons.append(f"source provider {provider_id!r} is unavailable")
         return None
     try:
         return await getter(item_id, provider_id, allow_update_metadata=False)
@@ -818,11 +840,21 @@ def _resolve_album_canonical_source(
 
     if not candidates:
         return None
+    # A library album can still carry the mapping of a deleted account until MA's cleanup of
+    # that provider has run.
+    candidates = [m for m in candidates if not is_removed_provider(mass, m.provider_instance)]
+    if not candidates:
+        LOGGER.warning(
+            "Omitting album %r (%s): its source provider was removed", album.name, album.uri
+        )
+        return None
 
     if source_provider_filter:
         filtered = [m for m in candidates if m.provider_instance == source_provider_filter]
         if not filtered:
-            if get_exact_music_provider(mass, source_provider_filter) is not None:
+            if get_exact_music_provider(
+                mass, source_provider_filter
+            ) is not None or is_removed_provider(mass, source_provider_filter):
                 LOGGER.warning(
                     "Omitting album %r (%s): no provider mapping on configured source %s",
                     album.name,
@@ -861,18 +893,22 @@ def _check_expected_providers(
     deferred_reasons: list[str],
 ) -> None:
     """Verify previously persisted and configured upstream provider instances are available."""
+    # A removed source is not waited for: its books lapse through this sync like any book
+    # that left the playlist.
     deferred_reasons.extend(
         f"known source provider {known_instance!r} is unavailable"
         for known_instance in sorted(known_source_instances)
         if known_instance
         and not _is_self_provider(mass, known_instance)
         and get_exact_music_provider(mass, known_instance) is None
+        and not is_removed_provider(mass, known_instance)
     )
 
     if (
         source_filter
         and not _is_self_provider(mass, source_filter)
         and get_exact_music_provider(mass, source_filter) is None
+        and not is_removed_provider(mass, source_filter)
     ):
         deferred_reasons.append(f"configured source provider {source_filter!r} is unavailable")
 

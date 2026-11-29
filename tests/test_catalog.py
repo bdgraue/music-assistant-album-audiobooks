@@ -389,12 +389,28 @@ async def test_discover_defers_for_unready_source_filter_known_instances_and_exp
     res_c = await discover_source_albums(mass_c.as_mass(), "", "", "tidal--wife")
     assert res_c.deferred_reason is not None
 
-    # Offline known_source_instances
+    # Offline known_source_instances: configured, but not loaded
     mass_d = FakeMass()
+    mass_d.register_provider(
+        FakeUpstreamProvider(
+            mass_d, "filesystem_local--nas", "filesystem_local", is_streaming_provider=False
+        )
+    )
+    mass_d.unregister_provider("filesystem_local--nas")
     res_d = await discover_source_albums(
         mass_d.as_mass(), "", "", "", known_source_instances={"filesystem_local--nas"}
     )
     assert res_d.deferred_reason is not None
+    # A known source and a configured source whose configuration is gone are not awaited.
+    mass_d.config.remove("providers/filesystem_local--nas")
+    res_removed = await discover_source_albums(
+        mass_d.as_mass(),
+        "",
+        "",
+        "filesystem_local--nas",
+        known_source_instances={"filesystem_local--nas"},
+    )
+    assert res_removed.deferred_reason is None
 
     # Explicit album_uris points to offline account while sibling is online
     mass_e = FakeMass()
@@ -1009,6 +1025,53 @@ async def test_timeline_takes_track_ids_of_the_exact_source_from_library_rows(
         build_timeline_from_tracks(
             "filesystem_local--fs1", "Kling/Buch", fs1.albums["Kling/Buch"], rows, {}
         )
+
+
+async def test_entries_of_a_removed_source_are_skipped_and_of_an_offline_one_defer() -> None:
+    """Playlist entries and URIs of a deleted account are skipped; a configured one defers."""
+    mass = FakeMass()
+    builtin = FakeUpstreamProvider(mass, "builtin", "builtin", is_streaming_provider=False)
+    gone = FakeUpstreamProvider(mass, "tidal--gone", "tidal")
+    for provider in (builtin, gone):
+        mass.register_provider(provider)
+    mass.music.playlists.library_playlists = [
+        Playlist(
+            item_id="1",
+            provider="library",
+            name="Hörbücher",
+            provider_mappings={_mapping("pl-b", "builtin", "builtin")},
+        )
+    ]
+    # builtin keeps an entry whose provider is not loaded (providers/builtin
+    # _resolve_playlist_item), naming the album by domain only.
+    entry = _make_track(
+        "trk-1",
+        "tidal--gone",
+        "Eins",
+        album=ItemMapping(
+            item_id="alb-1", provider="tidal", name="Buch", media_type=MediaType.ALBUM
+        ),
+    )
+    mass.music.playlists.playlist_items[("builtin", "pl-b")] = [entry]
+    uri = "tidal--gone://album/alb-2"
+
+    mass.unregister_provider("tidal--gone")
+    offline = await discover_source_albums(
+        mass.as_mass(), playlist_name="Hörbücher", album_uris_raw=uri, source_provider_filter=""
+    )
+    assert offline.deferred_reason is not None
+    assert offline.skipped_items == []
+
+    mass.config.remove("providers/tidal--gone")
+    removed = await discover_source_albums(
+        mass.as_mass(), playlist_name="Hörbücher", album_uris_raw=uri, source_provider_filter=""
+    )
+    assert removed.deferred_reason is None
+    assert removed.albums == []
+    assert [(ref, type(err)) for ref, err in removed.skipped_items] == [
+        (entry.uri, MediaNotFoundError),
+        (uri, MediaNotFoundError),
+    ]
 
 
 async def test_playlist_album_reference_by_domain_resolves_on_the_tracks_own_instance() -> None:

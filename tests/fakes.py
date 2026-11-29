@@ -1078,6 +1078,11 @@ class FakeMass:
         """Drop a provider from the registry like ``unload_provider`` does at its end."""
         self._providers.pop(instance_id)
 
+    def remove_provider(self, instance_id: str) -> None:
+        """Delete a provider like ``ConfigController.remove_provider_config``: config, then load."""
+        self.config.remove(f"{CONF_PROVIDERS}/{instance_id}")
+        self.unregister_provider(instance_id)
+
     def get_provider(
         self,
         provider_instance_or_domain: str,
