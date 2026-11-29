@@ -134,6 +134,10 @@ this is how Music Assistant treats any item available from more than one source.
 - **A source that is offline at startup** does not remove books: the sync is postponed, nothing is
   deleted from the library, and the provider syncs again as soon as the missing provider is
   loaded.
+- **An entry that can never be resolved**, such as an album the service removed, a track
+  without an album, or text that is not a URI, is skipped with a warning in the log. It does not
+  stop books that left the playlist from being removed. A temporary error of a source, on the
+  other hand, keeps all books for that sync.
 - **Search** only looks at this instance's own audiobooks. It never searches a streaming
   service's catalog.
 

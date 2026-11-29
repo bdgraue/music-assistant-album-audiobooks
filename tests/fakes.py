@@ -8,6 +8,7 @@ import inspect
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Sequence
 from contextlib import aclosing, asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import patch
 
@@ -843,6 +844,9 @@ class FakeMusicController:
         self.tracks = FakeTracksController(mass)
         self.audiobooks = FakeAudiobooksController(mass)
         self.sync_tasks: dict[str, BackgroundTask] = {}
+        # TasksController default (controllers/tasks/constants.py: DEFAULT_MAX_CONCURRENT_TASKS)
+        self.max_concurrent_tasks = 2
+        self.other_running_tasks = 0
         self.start_sync_calls: list[tuple[list[MediaType] | None, list[str] | None]] = []
 
     async def start_sync(
@@ -854,7 +858,10 @@ class FakeMusicController:
         Queue provider sync tasks and return them like ``MusicController.start_sync``.
 
         ``TasksController._queue_task`` leaves a RUNNING task untouched, so a call during a run
-        returns that task still RUNNING instead of queueing a second run.
+        returns that task still RUNNING instead of queueing a second run. A newly queued task
+        starts at once while fewer than ``max_concurrent_tasks`` tasks run: ``_start_pending_tasks``
+        creates its task eagerly and ``_run_task`` marks it RUNNING before its first await, so
+        ``run_task`` already returns it RUNNING.
         """
         self.start_sync_calls.append((media_types, providers))
         assert media_types is not None
@@ -868,13 +875,25 @@ class FakeMusicController:
                 )
                 if task.status != TaskStatus.RUNNING:
                     task.status = TaskStatus.PENDING
+                    task.started_at = None
+                    if self._running_tasks_count() < self.max_concurrent_tasks:
+                        self._mark_running(task)
                 tasks.append(task)
         self._signal_tasks_updated()
         return tasks
 
+    def _running_tasks_count(self) -> int:
+        running = sum(1 for task in self.sync_tasks.values() if task.status == TaskStatus.RUNNING)
+        return running + self.other_running_tasks
+
+    @staticmethod
+    def _mark_running(task: BackgroundTask) -> None:
+        task.status = TaskStatus.RUNNING
+        task.started_at = datetime.now(UTC)
+
     def begin_sync(self, task_id: str) -> None:
         """Mark a queued sync task RUNNING and announce it via ``TASKS_UPDATED``."""
-        self.sync_tasks[task_id].status = TaskStatus.RUNNING
+        self._mark_running(self.sync_tasks[task_id])
         self._signal_tasks_updated()
 
     def finish_sync(self, task_id: str, status: TaskStatus = TaskStatus.SUCCESS) -> None:
@@ -890,10 +909,11 @@ class FakeMusicController:
         sync run state carries the skipped ids and incomplete media types MA would act on.
         """
         task_id = f"music_sync_{provider.instance_id}_{MediaType.AUDIOBOOK.value}"
-        self.sync_tasks.setdefault(
+        task = self.sync_tasks.setdefault(
             task_id, BackgroundTask(name=task_id, id=task_id, status=TaskStatus.PENDING)
         )
-        self.begin_sync(task_id)
+        if task.status != TaskStatus.RUNNING:
+            self.begin_sync(task_id)
         skipped: list[SkippedSyncItem] = []
         original = provider.report_skipped_sync_item
 

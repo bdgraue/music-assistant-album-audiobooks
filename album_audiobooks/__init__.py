@@ -21,6 +21,8 @@ from music_assistant_models.enums import (
     TaskStatus,
 )
 from music_assistant_models.errors import (
+    InvalidProviderID,
+    InvalidProviderURI,
     MediaNotFoundError,
     MusicAssistantError,
     ProviderUnavailableError,
@@ -105,6 +107,14 @@ _IN_PLACE_CONFIG_CHANGES: Final[frozenset[str]] = frozenset(
     {f"values/{key}" for key in (*RUNTIME_CONFIG_KEYS, CONF_LOG_LEVEL)} | {"name"}
 )
 _ACTIVE_TASK_STATES: Final = frozenset({TaskStatus.PENDING, TaskStatus.RUNNING})
+# Discovery failures that repeat on every sync: an album or track the source no longer has,
+# a track without an album, or an entry that is not a valid URI.
+_PERMANENT_DISCOVERY_ERRORS: Final = (
+    MediaNotFoundError,
+    InvalidProviderURI,
+    InvalidProviderID,
+    ValueError,
+)
 _PLAYLIST_EVENTS: Final = (
     EventType.MEDIA_ITEM_ADDED,
     EventType.MEDIA_ITEM_UPDATED,
@@ -221,6 +231,24 @@ def _library_row_is_off(row: Audiobook, timeline: BookTimeline) -> bool:
     )
 
 
+def _as_provider_unavailable(cause: SourceUnavailableError) -> ProviderUnavailableError:
+    """Wrap a source outage in the MA error type that sync reporting logs as a warning."""
+    # _handle_sync_item_failure logs anything that is not a MusicAssistantError as an
+    # "unexpected error", which an offline source at startup is not.
+    err = ProviderUnavailableError(str(cause))
+    err.__cause__ = cause
+    return err
+
+
+def _started_before(task: BackgroundTask, moment: datetime) -> bool:
+    """Return whether ``task`` is a RUNNING run that started before ``moment``."""
+    if task.status != TaskStatus.RUNNING:
+        return False
+    if task.started_at is None:
+        raise ValueError(f"Running task {task.id} has no start time")
+    return task.started_at < moment
+
+
 def _author_names(book: Audiobook) -> list[str]:
     return [
         author.name if isinstance(author, Artist | ItemMapping) else author
@@ -298,7 +326,7 @@ class AlbumAudiobooksProvider(MusicProvider):
         ]
         if not self._expected_sources_ready():
             self.logger.info("Source providers are not ready yet; waiting for them to load")
-            self._arm_retry()
+            self._arm_retry(self._available_music_instances())
 
     @override
     async def unload(self, is_removed: bool = False) -> None:
@@ -315,6 +343,9 @@ class AlbumAudiobooksProvider(MusicProvider):
         """Yield the bound books; an unready source keeps the catalog and holds back deletions."""
         force_refresh = self._force_refresh_playlist
         self._force_refresh_playlist = False
+        # Taken before discovery: a source that loads while this run works must still count
+        # as gained for the retry, although its PROVIDERS_UPDATED arrives before it is armed.
+        available_at_start = self._available_music_instances()
         playlist_name = self._source_binding(CONF_PLAYLIST_NAME)
         result = await discover_source_albums(
             self.mass,
@@ -325,30 +356,21 @@ class AlbumAudiobooksProvider(MusicProvider):
             force_refresh_playlist=force_refresh,
         )
         self._remember_playlist(result)
-        deferred = result.deferred_reason is not None
-        if result.deferred_reason is not None:
-            self.logger.warning(
-                "Keeping the current audiobooks until all sources are ready: %s",
-                result.deferred_reason,
-            )
-            # item_id None makes MA skip the whole deletion pass of this sync run.
-            self.report_skipped_sync_item(
-                MediaType.AUDIOBOOK, None, SourceUnavailableError(result.deferred_reason)
-            )
-        for _source_ref, err in result.skipped_items:
-            # A failed playlist entry or album URI cannot be tied to a book id.
-            self.report_skipped_sync_item(MediaType.AUDIOBOOK, None, err)
-        if playlist_name and not result.playlist_provider_mappings and not deferred:
-            self.logger.warning(
-                "Playlist %r not found; it contributes no audiobooks", playlist_name
-            )
+        deferred = self._report_discovery(result, playlist_name)
 
         catalog: dict[str, Audiobook] = {}
         for album in result.albums:
             try:
                 timeline = await load_book_timeline(self.mass, album.book_id, self._state)
-            except (SourceUnavailableError, MusicAssistantError) as err:
-                deferred = deferred or isinstance(err, SourceUnavailableError)
+            except SourceUnavailableError as err:
+                deferred = True
+                if cached := self._catalog.get(album.book_id):
+                    catalog[album.book_id] = cached
+                self.report_skipped_sync_item(
+                    MediaType.AUDIOBOOK, album.book_id, _as_provider_unavailable(err)
+                )
+                continue
+            except MusicAssistantError as err:
                 if cached := self._catalog.get(album.book_id):
                     catalog[album.book_id] = cached
                 self.report_skipped_sync_item(MediaType.AUDIOBOOK, album.book_id, err)
@@ -359,7 +381,8 @@ class AlbumAudiobooksProvider(MusicProvider):
 
         if deferred:
             self._catalog.update(catalog)
-            self._arm_retry()
+            self._arm_retry(available_at_start)
+            self._retry_if_source_gained()
             return
         self._catalog = catalog
         self._catalog_complete = True
@@ -582,6 +605,34 @@ class AlbumAudiobooksProvider(MusicProvider):
             book_id, written_signature, source_instance=timeline.source_instance
         )
 
+    def _report_discovery(self, result: DiscoveryResult, playlist_name: str) -> bool:
+        """Report deferral and transient discovery failures; return whether sync is deferred."""
+        if result.deferred_reason is not None:
+            self.logger.warning(
+                "Keeping the current audiobooks until all sources are ready: %s",
+                result.deferred_reason,
+            )
+            # item_id None makes MA skip the whole deletion pass of this sync run.
+            self.report_skipped_sync_item(
+                MediaType.AUDIOBOOK,
+                None,
+                _as_provider_unavailable(SourceUnavailableError(result.deferred_reason)),
+            )
+        for source_ref, err in result.skipped_items:
+            if isinstance(err, _PERMANENT_DISCOVERY_ERRORS):
+                # Reported with item_id None it would hold back deletions on every later sync,
+                # because the entry fails again each time.
+                self.logger.warning("Skipping %s: %s", source_ref, err)
+                continue
+            # A failed playlist entry or album URI cannot be tied to a book id.
+            self.report_skipped_sync_item(MediaType.AUDIOBOOK, None, err)
+        deferred = result.deferred_reason is not None
+        if playlist_name and not result.playlist_provider_mappings and not deferred:
+            self.logger.warning(
+                "Playlist %r not found; it contributes no audiobooks", playlist_name
+            )
+        return deferred
+
     def _remember_playlist(self, result: DiscoveryResult) -> None:
         if result.playlist_provider_mappings:
             self._playlist_library_uri = result.playlist_library_uri
@@ -625,16 +676,19 @@ class AlbumAudiobooksProvider(MusicProvider):
         )
 
     async def _start_resync(self) -> None:
+        requested_at = datetime.now(UTC)
         tasks = await self.mass.music.start_sync(
             media_types=[MediaType.AUDIOBOOK], providers=[self.instance_id]
         )
         if not tasks:
             self.logger.warning("Audiobook library sync is disabled; changes are not synced")
             return
-        # start_sync leaves a RUNNING task as it is, and that run may have read the playlist
-        # before the change: wait for it to finish and then sync once more.
+        # start_sync leaves a run that is already RUNNING as it is, and that run may have read
+        # the playlist before the change: wait for it to finish and then sync once more. A run
+        # this call queued into a free task slot comes back RUNNING as well (the task starts
+        # eagerly), so only a run that started before the call counts.
         self._awaited_sync_task_ids = frozenset(
-            task.id for task in tasks if task.status == TaskStatus.RUNNING
+            task.id for task in tasks if _started_before(task, requested_at)
         )
         self._pending_resync = bool(self._awaited_sync_task_ids)
 
@@ -669,15 +723,17 @@ class AlbumAudiobooksProvider(MusicProvider):
             expected.add(source_provider)
         return all(get_exact_music_provider(self.mass, inst) is not None for inst in expected)
 
-    def _arm_retry(self) -> None:
+    def _arm_retry(self, baseline: frozenset[str]) -> None:
         if not self._retry_armed:
             self._retry_armed = True
-            self._retry_baseline = self._available_music_instances()
+            self._retry_baseline = baseline
 
     def _on_providers_updated(self, event: MassEvent) -> None:
+        if self._retry_armed:
+            self._retry_if_source_gained()
+
+    def _retry_if_source_gained(self) -> None:
         """Retry a deferred sync once a music provider became available."""
-        if not self._retry_armed:
-            return
         available = self._available_music_instances()
         gained = available - self._retry_baseline
         self._retry_baseline = available

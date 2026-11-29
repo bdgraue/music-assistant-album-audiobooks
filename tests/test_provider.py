@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 from collections.abc import AsyncGenerator
@@ -20,7 +21,11 @@ from music_assistant_models.enums import (
     ProviderFeature,
     TaskStatus,
 )
-from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
+from music_assistant_models.errors import (
+    MediaNotFoundError,
+    ProviderUnavailableError,
+    ResourceTemporarilyUnavailable,
+)
 from music_assistant_models.media_items import (
     Album,
     Audiobook,
@@ -115,46 +120,53 @@ def _add_playlist(world: World, library_id: str, name: str, builtin_id: str) -> 
     return playlist
 
 
-def _add_album(
+def _add_album(  # noqa: PLR0913
     world: World,
     album_id: str,
     name: str,
     durations_s: list[int],
     *,
     playlist_builtin_id: str | None = "pl-1",
+    source: FakeUpstreamProvider | None = None,
 ) -> str:
     """Create an upstream album, mark it in a playlist, and return its book id."""
+    upstream = source or world.tidal
+    instance, domain = upstream.instance_id, upstream.domain
     album = Album(
         item_id=album_id,
-        provider=TIDAL,
+        provider=instance,
         name=name,
         artists=UniqueList(
-            [ItemMapping(media_type=MediaType.ARTIST, item_id="kling", provider=TIDAL, name=AUTHOR)]
+            [
+                ItemMapping(
+                    media_type=MediaType.ARTIST, item_id="kling", provider=instance, name=AUTHOR
+                )
+            ]
         ),
-        provider_mappings={_mapping(album_id, "tidal", TIDAL)},
+        provider_mappings={_mapping(album_id, domain, instance)},
     )
     tracks = [
         Track(
             item_id=f"{album_id}-t{index}",
-            provider=TIDAL,
+            provider=instance,
             name=f"Kapitel {index}",
             duration=duration,
             disc_number=1,
             track_number=index,
             album=album,
-            provider_mappings={_mapping(f"{album_id}-t{index}", "tidal", TIDAL)},
+            provider_mappings={_mapping(f"{album_id}-t{index}", domain, instance)},
         )
         for index, duration in enumerate(durations_s, start=1)
     ]
-    world.tidal.albums[album_id] = album
-    world.tidal.album_tracks[album_id] = tracks
+    upstream.albums[album_id] = album
+    upstream.album_tracks[album_id] = tracks
     for track in tracks:
-        world.tidal.tracks[track.item_id] = track
+        upstream.tracks[track.item_id] = track
     if playlist_builtin_id is not None:
         world.mass.music.playlists.playlist_items[("builtin", playlist_builtin_id)].append(
             tracks[0]
         )
-    return f"{TIDAL}~{album_id}"
+    return f"{instance}~{album_id}"
 
 
 async def _create_provider(
@@ -162,6 +174,7 @@ async def _create_provider(
     instance_id: str = f"{DOMAIN}--max",
     *,
     playlist_name: str = "Hörbücher",
+    album_uris: str = "",
     values: dict[str, Any] | None = None,
 ) -> AlbumAudiobooksProvider:
     """Load the provider through the same steps as ``MusicAssistant._load_provider``."""
@@ -170,7 +183,11 @@ async def _create_provider(
         "domain": DOMAIN,
         "instance_id": instance_id,
         "values": values or {},
-        "setup_data": {"playlist_name": playlist_name, "album_uris": "", "source_provider": ""},
+        "setup_data": {
+            "playlist_name": playlist_name,
+            "album_uris": album_uris,
+            "source_provider": "",
+        },
     }
     world.mass.config.set(f"providers/{instance_id}", raw)
     manifest = await ProviderManifest.parse(str(MANIFEST))
@@ -505,7 +522,6 @@ async def test_playlist_event_burst_alias_matching_and_mid_sync_resync(tmp_path:
     assert len(music.start_sync_calls) == 0
     await mass.fire_timer(_only_timer(world))
     assert music.start_sync_calls == [([MediaType.AUDIOBOOK], [provider.instance_id])]
-    assert music.sync_tasks[sync_task_id].status == TaskStatus.PENDING
     await music.run_sync(provider)
     assert _last_force_refresh(world) is True
     await mass.settle()
@@ -513,7 +529,8 @@ async def test_playlist_event_burst_alias_matching_and_mid_sync_resync(tmp_path:
     await music.run_sync(provider)
     assert _last_force_refresh(world) is False
 
-    # An edit while the sync task runs: start_sync returns the RUNNING task unchanged.
+    # An edit while a run that started before it is RUNNING: start_sync returns that task
+    # unchanged, so one more run follows when it is done.
     music.begin_sync(sync_task_id)
     await _signal(world, EventType.MEDIA_ITEM_UPDATED, playlist.uri, playlist)
     await mass.fire_timer(_only_timer(world))
@@ -527,15 +544,48 @@ async def test_playlist_event_burst_alias_matching_and_mid_sync_resync(tmp_path:
     music.finish_sync(sync_task_id)
     await mass.settle()
     assert len(music.start_sync_calls) == 3
-    assert music.sync_tasks[sync_task_id].status == TaskStatus.PENDING
     await music.run_sync(provider)
     await mass.settle()
     assert _last_force_refresh(world) is True
     assert len(music.start_sync_calls) == 3
 
 
-async def test_boot_unready_source_reports_skipped_and_rearms_providers_updated(
+async def test_playlist_edit_runs_exactly_one_sync_with_free_or_busy_task_slots(
     tmp_path: Path,
+) -> None:
+    """The run start_sync starts itself is not mistaken for a run that predates the edit."""
+    world = _world(tmp_path)
+    playlist = _add_playlist(world, "1", "Hörbücher", "pl-1")
+    _add_album(world, "alb", "Die Känguru-Chroniken", [60])
+    provider = await _create_provider(world)
+    music = world.mass.music
+    sync_task_id = f"music_sync_{provider.instance_id}_audiobook"
+    await music.run_sync(provider)
+
+    # A free task slot: MA starts the queued run eagerly and returns it already RUNNING.
+    await _signal(world, EventType.MEDIA_ITEM_UPDATED, playlist.uri, playlist)
+    await world.mass.fire_timer(_only_timer(world))
+    assert music.sync_tasks[sync_task_id].status == TaskStatus.RUNNING
+    await music.run_sync(provider)
+    await world.mass.settle()
+    assert _last_force_refresh(world) is True
+    assert len(music.start_sync_calls) == 1
+
+    # Both task slots taken: the run waits PENDING and reads the playlist after the edit.
+    music.other_running_tasks = music.max_concurrent_tasks
+    await _signal(world, EventType.MEDIA_ITEM_UPDATED, playlist.uri, playlist)
+    await world.mass.fire_timer(_only_timer(world))
+    assert music.sync_tasks[sync_task_id].status == TaskStatus.PENDING
+    music.other_running_tasks = 0
+    await music.run_sync(provider)
+    await world.mass.settle()
+    assert _last_force_refresh(world) is True
+    assert len(music.start_sync_calls) == 2
+    assert world.mass.timers == {}
+
+
+async def test_boot_unready_source_reports_skipped_and_rearms_providers_updated(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """An offline source defers the sync, keeps the catalog, and retries once it is back."""
     world = _world(tmp_path)
@@ -554,8 +604,14 @@ async def test_boot_unready_source_reports_skipped_and_rearms_providers_updated(
     assert deferred.items == []
     [skipped] = deferred.skipped
     assert (skipped.media_type, skipped.item_id) == (MediaType.AUDIOBOOK, None)
-    assert isinstance(skipped.err, SourceUnavailableError)
+    # A MusicAssistantError makes MA log the expected deferral as a warning, not as an
+    # "unexpected error".
+    assert isinstance(skipped.err, ProviderUnavailableError)
+    assert isinstance(skipped.err.__cause__, SourceUnavailableError)
     assert TIDAL in str(skipped.err)
+    assert [
+        record.levelname for record in caplog.records if "Skipping sync" in record.getMessage()
+    ] == ["WARNING"]
     assert deferred.run_state.incomplete_media_types == {MediaType.AUDIOBOOK}
     assert [
         book.item_id
@@ -787,3 +843,73 @@ async def test_multi_instance_distinct_and_shared_album_isolation(tmp_path: Path
     world.tidal.available = False
     with pytest.raises(ProviderUnavailableError):
         await max_.get_resume_position(shared, MediaType.AUDIOBOOK)
+
+
+async def test_permanent_discovery_failures_do_not_hold_back_deletions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Entries that can never resolve are skipped with a warning; transient ones hold deletions."""
+    world = _world(tmp_path)
+    _add_playlist(world, "1", "Hörbücher", "pl-1")
+    book_id = _add_album(world, "alb", "Die Känguru-Chroniken", [60])
+    orphan = Track(
+        item_id="orphan",
+        provider=TIDAL,
+        name="Ohne Album",
+        duration=60,
+        provider_mappings={_mapping("orphan", "tidal", TIDAL)},
+    )
+    world.tidal.tracks["orphan"] = orphan
+    world.mass.music.playlists.playlist_items[("builtin", "pl-1")].append(orphan)
+    provider = await _create_provider(
+        world, album_uris=f"{TIDAL}://album/removed, not-a-uri, {TIDAL}://album/flaky"
+    )
+    get_album = world.tidal.get_album
+
+    async def _get_album(prov_album_id: str) -> Album:
+        if prov_album_id == "flaky":
+            raise ResourceTemporarilyUnavailable("Tidal answered 503")
+        return await get_album(prov_album_id)
+
+    monkeypatch.setattr(world.tidal, "get_album", _get_album)
+    flaky = await world.mass.music.run_sync(provider)
+    assert [item.item_id for item in flaky.items] == [book_id]
+    [skipped] = flaky.skipped
+    assert (skipped.item_id, type(skipped.err)) == (None, ResourceTemporarilyUnavailable)
+    assert flaky.run_state.incomplete_media_types == {MediaType.AUDIOBOOK}
+
+    world.tidal.albums["flaky"] = world.tidal.albums["alb"]
+    monkeypatch.setattr(world.tidal, "get_album", get_album)
+    healthy = await world.mass.music.run_sync(provider)
+    assert [item.item_id for item in healthy.items] == [book_id]
+    assert healthy.skipped == []
+    assert healthy.run_state.incomplete_media_types == set()
+
+
+async def test_source_loaded_during_deferred_sync_triggers_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A source that finishes loading while the deferred run still works is not missed."""
+    world = _world(tmp_path)
+    mass = world.mass
+    _add_playlist(world, "1", "Hörbücher", "pl-1")
+    spotify = FakeUpstreamProvider(mass, "spotify--x", "spotify")
+    mass.register_provider(spotify)
+    _add_album(world, "early", "Känguru-Offenbarung", [60], source=spotify)
+    _add_album(world, "late", "Die Känguru-Chroniken", [60])
+    world.tidal.available = False
+    provider = await _create_provider(world)
+    assert mass.timers == {}
+    get_album_tracks = spotify.get_album_tracks
+
+    async def _tidal_loads_meanwhile(prov_album_id: str) -> list[Track]:
+        world.tidal.available = True
+        mass.signal_event(EventType.PROVIDERS_UPDATED, data=mass.get_providers())
+        await asyncio.sleep(0)
+        return await get_album_tracks(prov_album_id)
+
+    monkeypatch.setattr(spotify, "get_album_tracks", _tidal_loads_meanwhile)
+    deferred = await mass.music.run_sync(provider)
+    await mass.settle()
+    assert deferred.run_state.incomplete_media_types == {MediaType.AUDIOBOOK}
+    _only_timer(world)
