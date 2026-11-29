@@ -11,9 +11,10 @@ audiobooks. It needs no change to Music Assistant itself and installs no Python 
 
 - Marked albums appear under Audiobooks and in Continue Listening, with one progress bar for the
   whole book and one chapter per track.
-- Works with albums from any music source connected to Music Assistant (Tidal, Spotify, Qobuz,
-  Apple Music, Deezer, local files). Each track is decoded by Music Assistant through its own
-  source account and handed to the player as one continuous stream. No audio is written to disk.
+- Takes its albums from the music sources connected to Music Assistant, such as local files or
+  a streaming service. Only local files have been tested so far; see
+  [Tested with](#tested-with). Each track is decoded by Music Assistant through its own source
+  account and handed to the player as one continuous stream. No audio is written to disk.
 - Resume overlap: when you continue a book, playback starts a few seconds before the point where
   you stopped, either a fixed amount or depending on how long the pause was, optionally snapped
   to the start of a chapter. Pausing again inside that overlap does not move your saved position
@@ -40,6 +41,10 @@ Adding or removing an album in a Music Assistant playlist, or creating, renaming
 playlist, requests a sync of the audiobooks about two seconds later; if a sync is already running,
 one more follows when it is done. A playlist that does not exist yet, or is empty, is not an error: the instance
 simply has no audiobooks until you create or fill it.
+
+Renaming a playlist that the instance finds by name is the same as deleting it: the sync that
+follows removes all its audiobooks, until you enter the new name under **Reconfigure**. A
+playlist entered as a URI keeps its audiobooks when it is renamed.
 
 ## Installation (Docker, including Synology)
 
@@ -105,11 +110,23 @@ Give every listener an instance of their own:
 1. Create one Album Audiobooks instance per listener, each bound to its own playlist name
    (for example `Hörbücher Max` and `Hörbücher Lena`) instead of everyone sharing `Hörbücher`.
 2. In Music Assistant's user management, restrict **every** listening account, including an
-   administrator who also listens, to their own Album Audiobooks instance: the user's provider
-   filter lists that one Album Audiobooks instance and none of the others. For a user without a
-   provider filter, Music Assistant reports playback to every instance that holds the book and
-   takes the resume point from whichever instance answers first, so progress mixes between
-   listeners.
+   administrator who also listens, to their own Album Audiobooks instance: of the Album
+   Audiobooks instances, the user's provider filter lists only their own. It may also list the
+   music sources and Music Assistant's built-in provider, which holds the playlists created in
+   Music Assistant, so the listener can browse albums and edit their playlist. Which books an
+   instance syncs does not depend on the filter of the user who starts the sync. For a user
+   without a provider filter, Music Assistant reports playback to every instance that holds the
+   book and takes the resume point from whichever instance answers first, so progress mixes
+   between listeners.
+3. With a service that allows one stream per account, listening at the same time needs one
+   account per listener. In Music Assistant 2.10.14 that applies to Tidal and Apple Music, and to
+   Spotify with the Soloist playback backend. A playing audiobook keeps the stream slot of its
+   account for the whole book, not only for one track: Music Assistant reads the stream ahead
+   into its buffer while the book plays and keeps it open for about five minutes into a pause. A
+   second stream on the same account, another audiobook or music on another player, then fails
+   with a stream limit error, and if another stream takes the slot at a chapter boundary, the
+   playing book stops after five seconds. This follows from the 2.10.14 source and has not been
+   tested with a streaming account.
 
 Each instance keeps its own catalog and its own state file. If two instances contain the very same
 album, Music Assistant merges them into one library entry that carries both instances. Saved
@@ -122,9 +139,16 @@ this is how Music Assistant treats any item available from more than one source.
 - **Resume overlap applies when playback is started on the book**: from Continue Listening, the
   play button of the audiobook, or Home Assistant's `music_assistant.play_media`.
 - **Choosing a chapter** in the chapter list skips the resume calculation. Music Assistant
-  subtracts 500 ms from the chapter start and rounds down to whole seconds. Chapter starts are
-  themselves whole seconds rounded from the real track lengths, so playback begins up to about
-  two seconds before the chapter's first track, never after it; a test on 2.10.14 measured 1.4 s.
+  subtracts 500 ms from the chapter start and rounds down to whole seconds. Once every track
+  before the chapter has played to its end once, chapter starts are whole seconds rounded from
+  the measured track lengths, so playback begins up to about two seconds before the chapter's
+  first track, never after it; tests on 2.10.14 measured 0.6 to 1.5 s. Before that, chapter
+  starts are sums of the whole-second track lengths the source reports. For a chapter that
+  starts after the first minute this adds at most the rounding of the previous track, because
+  the provider then maps the position onto its own track boundaries. Within the first minute
+  Music Assistant seeks in real audio time, so the shortfall of every track before the chapter
+  adds up: in a test with eight tracks of 4.9 s, choosing the eighth chapter started playback
+  at least 7.3 s and two tracks early.
 - **Pressing play on a player whose queue is still parked on the book** continues from the
   position the queue remembered and does not ask this provider; the resume overlap does not
   apply. Start the book again from Continue Listening or the audiobook view to get it.
@@ -138,9 +162,15 @@ this is how Music Assistant treats any item available from more than one source.
   deleted from the library, and the provider syncs again as soon as the missing provider is
   loaded.
 - **An entry that can never be resolved**, such as an album the service removed, a track
-  without an album, or text that is not a URI, is skipped with a warning in the log. It does not
-  stop books that left the playlist from being removed. A temporary error of a source, on the
-  other hand, keeps all books for that sync.
+  without an album, a track of a provider you deleted, or text that is not a URI, is skipped
+  with a warning in the log. It does not stop books that left the playlist from being removed.
+  A temporary error of a source, on the other hand, keeps all books for that sync. A configured
+  playlist URI that no longer resolves counts as an empty playlist: the sync removes all books
+  that came from it.
+- **A deleted source provider** is not waited for: the next sync drops its books from the
+  instance. Adding the same account again gives it a new instance ID, so its albums become new
+  books; the saved progress of the old books stays in the state file but is not carried over. A
+  provider that is only disabled or fails to load counts as offline and holds back deletions.
 - **Search** only looks at this instance's own audiobooks. It never searches a streaming
   service's catalog.
 - **Texts are English only.** Music Assistant 2.10.14 translates only from its own compiled
@@ -148,6 +178,20 @@ this is how Music Assistant treats any item available from more than one source.
   The setup and options forms show the English labels and descriptions the provider sets itself,
   also in a German interface, and a form error appears as its code, for example
   `invalid_album_uris`.
+
+## Tested with
+
+- Music Assistant 2.10.14, the `latest` image of 27 November 2026, in a local Docker container,
+  with a Snapcast player.
+- Local files through `filesystem_local`, with one instance that imports into the library and
+  one that does not. Tested were sync from a playlist and from album URIs, chapters, playback
+  across tracks, resume with rewind and chapter snapping, measuring and correcting track
+  lengths, reconfiguring, restarts, and two listeners with their own instance and provider
+  filter.
+
+Streaming services (Tidal, Spotify, Qobuz, Apple Music, Deezer) are untested. Before relying on
+one, check with a real account: a book playing across a track change, a seek of more than
+60 seconds, resuming after a pause of more than five minutes, and two players at the same time.
 
 ## Roadmap: Community Catalog (2.11 and later)
 

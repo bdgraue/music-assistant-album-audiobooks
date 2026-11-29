@@ -16,7 +16,7 @@
     },
     "album_uris": {
       "label": "Album URIs",
-      "description": "Optional comma- or newline-separated album URIs (for example tidal--instance://album/12345 or library://album/42) to include directly."
+      "description": "Optional comma-separated album URIs (for example tidal--instance://album/12345 or library://album/42) to include directly."
     },
     "source_provider": {
       "label": "Source provider instance ID",

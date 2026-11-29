@@ -16,7 +16,7 @@
     },
     "album_uris": {
       "label": "Album-URIs",
-      "description": "Optionale durch Komma oder Zeilenumbruch getrennte Album-URIs (z. B. tidal--instanz://album/12345 oder library://album/42) zur direkten Einbindung."
+      "description": "Optionale, durch Komma getrennte Album-URIs (z. B. tidal--instanz://album/12345 oder library://album/42) zur direkten Einbindung."
     },
     "source_provider": {
       "label": "Quell-Provider-Instanz-ID",
