@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Callable, Sequence
-from contextlib import asynccontextmanager, nullcontext
+import copy
+import inspect
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Sequence
+from contextlib import aclosing, asynccontextmanager, nullcontext
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import patch
 
+from music_assistant_models.background_task import BackgroundTask
 from music_assistant_models.config_entries import ConfigValueType, ProviderConfig
 from music_assistant_models.enums import (
     ContentType,
@@ -15,10 +20,13 @@ from music_assistant_models.enums import (
     ProviderFeature,
     ProviderType,
     StreamType,
+    TaskStatus,
 )
 from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
+from music_assistant_models.event import MassEvent
 from music_assistant_models.media_items import (
     Album,
+    Audiobook,
     AudioFormat,
     Playlist,
     ProviderMapping,
@@ -27,7 +35,13 @@ from music_assistant_models.media_items import (
 from music_assistant_models.provider import ProviderManifest
 from music_assistant_models.streamdetails import StreamDetails
 
-from music_assistant.constants import CONF_PROVIDERS, PlaylistPlayableItem
+from music_assistant.constants import (
+    CONF_ENTRY_LIBRARY_SYNC_AUDIOBOOKS,
+    CONF_PROVIDERS,
+    DEFAULT_PROVIDER_CONFIG_ENTRIES,
+    PlaylistPlayableItem,
+)
+from music_assistant.models.music_provider import SYNC_RUN_STATE, MusicProvider, SyncRunState
 
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
@@ -88,6 +102,7 @@ class FakeConfigController:
         """Initialize empty provider configuration storage."""
         self._data: dict[str, Any] = {CONF_PROVIDERS: {}}
         self.initialized = True
+        self.mass: FakeMass | None = None
 
     def get(self, key: str, default: Any = None) -> Any:
         """Return value at slash-separated ``key`` or ``default`` when missing or None."""
@@ -162,9 +177,28 @@ class FakeConfigController:
         encrypted: bool = False,  # noqa: FBT001, FBT002
         immediate: bool = False,  # noqa: FBT001, FBT002
     ) -> None:
-        """Set raw config entry value for ``provider_instance``."""
+        """Set raw config entry value for ``provider_instance`` like ``ProviderConfigMixin``."""
+        if not self.get(f"{CONF_PROVIDERS}/{provider_instance}"):
+            raise KeyError(f"Invalid provider_instance: {provider_instance}")
         stored = self.encrypt_string(value) if encrypted and isinstance(value, str) else value
         self.set(f"{CONF_PROVIDERS}/{provider_instance}/values/{key}", stored, immediate=immediate)
+        if self.mass is not None and (
+            (provider := self.mass.get_provider(provider_instance, return_unavailable=True))
+            and (entry := provider.config.values.get(key))
+        ):
+            entry.value = stored
+
+    async def rehydrate_provider_config(self, provider: Provider) -> None:
+        """Re-parse ``provider.config`` against its full entry set like the real controller."""
+        raw_conf = self.get(f"{CONF_PROVIDERS}/{provider.instance_id}")
+        if not raw_conf:
+            return
+        entries = [
+            *DEFAULT_PROVIDER_CONFIG_ENTRIES,
+            CONF_ENTRY_LIBRARY_SYNC_AUDIOBOOKS,
+            *await provider.get_config_entries(),
+        ]
+        provider.config = cast("ProviderConfig", ProviderConfig.parse(entries, raw_conf))
 
     def get_provider_setup_value(
         self,
@@ -362,6 +396,7 @@ class _FakePlaylistsBase:
         self.playlist_items: dict[tuple[str, str], list[PlaylistPlayableItem]] = {}
         self.library_items_calls: list[tuple[int, int]] = []
         self.get_calls: list[tuple[str, str, bool]] = []
+        self.tracks_calls: list[tuple[str, str, bool]] = []
         self.on_yield_track: Callable[[int, PlaylistPlayableItem], None] | None = None
 
     async def library_items(
@@ -407,7 +442,9 @@ class _FakePlaylistsBase:
         force_refresh: bool = False,  # noqa: FBT001, FBT002
     ) -> list[PlaylistPlayableItem]:
         """Resolve items faithfully matching MA ``_get_provider_playlist_tracks``."""
-        _ = force_refresh
+        if not isinstance(force_refresh, bool):
+            raise TypeError(f"force_refresh must be a bool, got {force_refresh!r}")
+        self.tracks_calls.append((item_id, provider_instance_id_or_domain, force_refresh))
         prov_id = provider_instance_id_or_domain
         prov_item_id = item_id
         if prov_id == "library":
@@ -597,14 +634,286 @@ class FakeTracksController:
         return await cast("FakeUpstreamProvider", provider).get_track(item_id)
 
 
+@dataclass(frozen=True, slots=True)
+class PlaylogWrite:
+    """A library playlog row written by ``AudiobooksController._set_playlog``."""
+
+    db_id: str
+    fully_played: bool | None
+    resume_position_ms: int | None
+
+
+def _copy_audiobook(item: Audiobook) -> Audiobook:
+    """Return an isolated copy so callers never alias the fake database rows."""
+    return copy.deepcopy(item)
+
+
+class FakeAudiobooksController:
+    """Fake ``AudiobooksController`` holding library rows and their library playlog."""
+
+    def __init__(self, mass: FakeMass) -> None:
+        """Initialize empty library storage and call logs."""
+        self.mass = mass
+        self._rows: dict[str, Audiobook] = {}
+        self._next_id = 1
+        self.library_items_calls: list[dict[str, Any]] = []
+        self.update_calls: list[tuple[str, Audiobook, bool]] = []
+        self.playlog_writes: list[PlaylogWrite] = []
+        self.before_update: Callable[[], Awaitable[None]] | None = None
+
+    def add_row(self, item: Audiobook) -> Audiobook:
+        """Insert ``item`` as a new library row and return the stored copy."""
+        db_id = str(self._next_id)
+        self._next_id += 1
+        row = _copy_audiobook(item)
+        row.item_id = db_id
+        row.provider = "library"
+        for mapping in row.provider_mappings:
+            mapping.in_library = True
+        self._rows[db_id] = row
+        return _copy_audiobook(row)
+
+    def replace_row(self, item: Audiobook) -> None:
+        """Store ``item`` over its existing row, as edits through the UI would."""
+        assert item.item_id in self._rows
+        self._rows[item.item_id] = _copy_audiobook(item)
+
+    def remove_row(self, db_id: str) -> None:
+        """Delete a row from the library."""
+        del self._rows[db_id]
+
+    def get_row(self, db_id: str) -> Audiobook:
+        """Return a copy of the stored row for ``db_id``."""
+        return _copy_audiobook(self._rows[db_id])
+
+    def rows(self) -> list[Audiobook]:
+        """Return copies of all stored rows."""
+        return [_copy_audiobook(row) for row in self._rows.values()]
+
+    def add_or_merge(self, item: Audiobook) -> Audiobook:
+        """
+        Add a synced provider item, merging it into a row with the same name and authors.
+
+        Mirrors ``add_item_to_library``: ``compare_audiobook`` matches sibling instances that
+        expose the same album onto one row that then holds both provider mappings.
+        """
+        if existing := self._find_by_prov_mappings(item.provider_mappings):
+            return existing
+        for row in self._rows.values():
+            if row.name.casefold() == item.name.casefold() and list(row.authors) == list(
+                item.authors
+            ):
+                for mapping in item.provider_mappings:
+                    merged = copy.deepcopy(mapping)
+                    merged.in_library = True
+                    row.provider_mappings.add(merged)
+                return _copy_audiobook(row)
+        return self.add_row(item)
+
+    def _find_by_prov_mappings(self, mappings: set[ProviderMapping]) -> Audiobook | None:
+        for mapping in mappings:
+            if found := self._find_by_prov_id(mapping.item_id, mapping.provider_instance):
+                return found
+        return None
+
+    def _find_by_prov_id(
+        self, item_id: str, provider_instance_id_or_domain: str
+    ) -> Audiobook | None:
+        for row in self._rows.values():
+            for mapping in row.provider_mappings:
+                if mapping.item_id == item_id and provider_instance_id_or_domain in (
+                    mapping.provider_instance,
+                    mapping.provider_domain,
+                ):
+                    return _copy_audiobook(row)
+        return None
+
+    async def library_items(  # noqa: PLR0913, PLR0917
+        self,
+        favorite: bool | None = None,  # noqa: FBT001
+        search: str | None = None,
+        limit: int = 500,
+        offset: int = 0,
+        order_by: str = "sort_name",
+        provider: str | list[str] | None = None,
+        **kwargs: Any,
+    ) -> list[Audiobook]:
+        """Return in-library rows filtered like ``get_library_items_by_query``."""
+        self.library_items_calls.append(
+            {"search": search, "limit": limit, "offset": offset, "provider": provider, **kwargs}
+        )
+        _ = (favorite, order_by)
+        providers = [provider] if isinstance(provider, str) else provider
+        matches = [
+            row
+            for row in self._rows.values()
+            if (
+                providers is None
+                or any(
+                    m.provider_instance in providers and m.in_library for m in row.provider_mappings
+                )
+            )
+            and (search is None or search.casefold() in row.name.casefold())
+        ]
+        return [_copy_audiobook(row) for row in matches[offset : offset + limit]]
+
+    async def get_library_item_by_prov_id(
+        self,
+        item_id: str,
+        provider_instance_id_or_domain: str,
+    ) -> Audiobook | None:
+        """Return the library row mapped to the given provider item, if present."""
+        assert item_id
+        assert provider_instance_id_or_domain
+        return self._find_by_prov_id(item_id, provider_instance_id_or_domain)
+
+    async def update_item_in_library(
+        self,
+        item_id: str | int,
+        update: Audiobook,
+        overwrite: bool = False,  # noqa: FBT001, FBT002
+    ) -> Audiobook:
+        """Update a row like ``AudiobooksController._update_library_item`` and ``_set_playlog``."""
+        db_id = str(item_id)
+        self.update_calls.append((db_id, _copy_audiobook(update), overwrite))
+        if self.before_update is not None:
+            await self.before_update()
+        cur = self._rows[db_id]
+        new = copy.deepcopy(update)
+        if overwrite:
+            cur.metadata = new.metadata
+            cur.name = new.name
+            cur.sort_name = new.sort_name
+            cur.version = new.version
+            cur.authors = new.authors
+            cur.narrators = new.narrators
+            cur.duration = new.duration
+            cur.provider_mappings = new.provider_mappings
+        else:
+            cur.metadata = cur.metadata.update(new.metadata)
+            cur.version = cur.version or new.version
+            cur.authors = cur.authors or new.authors
+            cur.narrators = cur.narrators or new.narrators
+            cur.duration = cur.duration or new.duration
+            cur.provider_mappings = {*new.provider_mappings, *cur.provider_mappings}
+        cur.publisher = cur.publisher or new.publisher
+        # _set_playlog returns before touching library playlog rows when both are None.
+        if new.fully_played is not None or new.resume_position_ms is not None:
+            self.playlog_writes.append(
+                PlaylogWrite(
+                    db_id=db_id,
+                    fully_played=new.fully_played,
+                    resume_position_ms=new.resume_position_ms,
+                )
+            )
+            cur.fully_played = new.fully_played
+            cur.resume_position_ms = new.resume_position_ms
+        library_item = _copy_audiobook(cur)
+        self.mass.signal_event(EventType.MEDIA_ITEM_UPDATED, library_item.uri, library_item)
+        return library_item
+
+
+@dataclass(frozen=True, slots=True)
+class SkippedSyncItem:
+    """One ``MusicProvider.report_skipped_sync_item`` call."""
+
+    media_type: MediaType
+    item_id: str | None
+    err: Exception
+
+
+@dataclass(slots=True)
+class SyncRun:
+    """Outcome of one fake library sync run."""
+
+    items: list[Audiobook]
+    skipped: list[SkippedSyncItem]
+    run_state: SyncRunState
+    library_rows: list[Audiobook] = field(default_factory=list)
+
+
 class FakeMusicController:
-    """Container for playlist, album, and track fake controllers."""
+    """Container for media controllers plus the managed library sync tasks."""
 
     def __init__(self, mass: FakeMass) -> None:
         """Initialize child media controllers."""
+        self.mass = mass
         self.playlists: _FakePlaylistsBase = FakePlaylistsController(mass)
         self.albums = FakeAlbumsController(mass)
         self.tracks = FakeTracksController(mass)
+        self.audiobooks = FakeAudiobooksController(mass)
+        self.sync_tasks: dict[str, BackgroundTask] = {}
+        self.start_sync_calls: list[tuple[list[MediaType] | None, list[str] | None]] = []
+
+    async def start_sync(
+        self,
+        media_types: list[MediaType] | None = None,
+        providers: list[str] | None = None,
+    ) -> list[BackgroundTask]:
+        """
+        Queue provider sync tasks and return them like ``MusicController.start_sync``.
+
+        ``TasksController._queue_task`` leaves a RUNNING task untouched, so a call during a run
+        returns that task still RUNNING instead of queueing a second run.
+        """
+        self.start_sync_calls.append((media_types, providers))
+        assert media_types is not None
+        assert providers is not None
+        tasks: list[BackgroundTask] = []
+        for media_type in media_types:
+            for instance_id in providers:
+                task_id = f"music_sync_{instance_id}_{media_type.value}"
+                task = self.sync_tasks.setdefault(
+                    task_id, BackgroundTask(name=task_id, id=task_id, status=TaskStatus.IDLE)
+                )
+                if task.status != TaskStatus.RUNNING:
+                    task.status = TaskStatus.PENDING
+                tasks.append(task)
+        self._signal_tasks_updated()
+        return tasks
+
+    def begin_sync(self, task_id: str) -> None:
+        """Mark a queued sync task RUNNING and announce it via ``TASKS_UPDATED``."""
+        self.sync_tasks[task_id].status = TaskStatus.RUNNING
+        self._signal_tasks_updated()
+
+    def finish_sync(self, task_id: str, status: TaskStatus = TaskStatus.SUCCESS) -> None:
+        """Mark a running sync task finished and announce it via ``TASKS_UPDATED``."""
+        self.sync_tasks[task_id].status = status
+        self._signal_tasks_updated()
+
+    async def run_sync(self, provider: MusicProvider, *, add_to_library: bool = True) -> SyncRun:
+        """
+        Run the audiobook library sync of ``provider`` the way ``_sync_library_audiobooks`` does.
+
+        Records ``report_skipped_sync_item`` calls while still running the real method, so the
+        sync run state carries the skipped ids and incomplete media types MA would act on.
+        """
+        task_id = f"music_sync_{provider.instance_id}_{MediaType.AUDIOBOOK.value}"
+        self.sync_tasks.setdefault(
+            task_id, BackgroundTask(name=task_id, id=task_id, status=TaskStatus.PENDING)
+        )
+        self.begin_sync(task_id)
+        skipped: list[SkippedSyncItem] = []
+        original = provider.report_skipped_sync_item
+
+        def _record(media_type: MediaType, item_id: str | None, err: Exception) -> None:
+            skipped.append(SkippedSyncItem(media_type, item_id, err))
+            original(media_type, item_id, err)
+
+        run_state = SyncRunState()
+        token = SYNC_RUN_STATE.set(run_state)
+        try:
+            with patch.object(provider, "report_skipped_sync_item", side_effect=_record):
+                items = [item async for item in provider.get_library_audiobooks()]
+        finally:
+            SYNC_RUN_STATE.reset(token)
+        rows = [self.audiobooks.add_or_merge(item) for item in items] if add_to_library else []
+        self.finish_sync(task_id)
+        return SyncRun(items=items, skipped=skipped, run_state=run_state, library_rows=rows)
+
+    def _signal_tasks_updated(self) -> None:
+        self.mass.signal_event(EventType.TASKS_UPDATED, data=list(self.sync_tasks.values()))
 
 
 class FakeStreamsAudio:
@@ -631,8 +940,13 @@ class FakeStreamsAudio:
         _ = (filter_params, chunk_seconds, source_wait_timeout)
         self.get_media_stream_calls.append((streamdetails, pcm_format, seek_position))
         if self.custom_handler is not None:
-            async for chunk in self.custom_handler(streamdetails, pcm_format, seek_position):
-                yield chunk
+            # The real stream closes its ffmpeg process when closed; aclosing forwards the close
+            # to the handler at once instead of leaving it to garbage collection.
+            async with aclosing(
+                self.custom_handler(streamdetails, pcm_format, seek_position)
+            ) as handler_stream:
+                async for chunk in handler_stream:
+                    yield chunk
             return
 
         provider = self.mass.get_provider(streamdetails.provider, return_unavailable=True)
@@ -649,6 +963,16 @@ class FakeStreamsController:
         self.audio = FakeStreamsAudio(mass)
 
 
+@dataclass(slots=True)
+class FakeTimer:
+    """A pending ``MusicAssistant.call_later`` timer."""
+
+    delay: float
+    target: Callable[..., Any]
+    args: tuple[Any, ...]
+    kwargs: dict[str, Any]
+
+
 class FakeMass:
     """Faithful in-memory ``MusicAssistant`` test double."""
 
@@ -657,11 +981,18 @@ class FakeMass:
         self.storage_path = storage_path
         self.cache = FakeCache()
         self.config = FakeConfigController()
+        self.config.mass = self
         self.music = FakeMusicController(self)
         self.streams = FakeStreamsController(self)
         self._providers: dict[str, Provider | FakeUpstreamProvider] = {}
         self.events: list[tuple[EventType, str | None, Any]] = []
         self._tasks: set[asyncio.Task[Any]] = set()
+        self._tracked_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._subscribers: list[
+            tuple[Callable[[MassEvent], Any], tuple[EventType, ...] | None]
+        ] = []
+        self.timers: dict[str, FakeTimer] = {}
+        self.load_provider_config_calls: list[ProviderConfig] = []
 
     def as_mass(self) -> MusicAssistant:
         """Return ``self`` typed as ``MusicAssistant`` for strict mypy checks."""
@@ -671,6 +1002,10 @@ class FakeMass:
         """Register ``provider`` by instance ID and record its config."""
         self._providers[provider.instance_id] = provider
         self.config.register_provider_config(provider.config)
+
+    def unregister_provider(self, instance_id: str) -> None:
+        """Drop a provider from the registry like ``unload_provider`` does at its end."""
+        self._providers.pop(instance_id)
 
     def get_provider(
         self,
@@ -697,26 +1032,116 @@ class FakeMass:
         """Return all registered provider instances."""
         return list(self._providers.values())
 
+    def subscribe(
+        self,
+        cb_func: Callable[[MassEvent], Any],
+        event_filter: EventType | tuple[EventType, ...] | None = None,
+        id_filter: str | tuple[str, ...] | None = None,
+    ) -> Callable[[], None]:
+        """Add an event listener and return its remover like ``MusicAssistant.subscribe``."""
+        assert id_filter is None
+        if isinstance(event_filter, EventType):
+            event_filter = (event_filter,)
+        listener = (cb_func, event_filter)
+        self._subscribers.append(listener)
+
+        def remove_listener() -> None:
+            self._subscribers.remove(listener)
+
+        return remove_listener
+
+    @property
+    def subscriber_count(self) -> int:
+        """Return the number of registered event listeners."""
+        return len(self._subscribers)
+
     def signal_event(
         self,
         event: EventType,
         object_id: str | None = None,
         data: Any = None,
     ) -> None:
-        """Record an emitted Music Assistant event."""
+        """Record an event and dispatch it like ``MusicAssistant.signal_event``."""
         self.events.append((event, object_id, data))
+        event_obj = MassEvent(event=event, object_id=object_id, data=data)
+        for cb_func, event_filter in list(self._subscribers):
+            if event_filter is not None and event not in event_filter:
+                continue
+            if inspect.iscoroutinefunction(cb_func):
+                self.create_task(cb_func, event_obj)
+            else:
+                asyncio.get_running_loop().call_soon(cb_func, event_obj)
 
     def create_task(
         self,
-        target: Any,
+        target: Callable[..., Coroutine[Any, Any, Any]] | Coroutine[Any, Any, Any],
         *args: Any,
         task_id: str | None = None,
+        abort_existing: bool = False,
+        eager_start: bool = True,
+        log_exceptions: bool = True,
         **kwargs: Any,
     ) -> asyncio.Task[Any]:
-        """Schedule an asyncio task like ``MusicAssistant.create_task``."""
-        _ = task_id
-        coro = target(*args, **kwargs) if callable(target) else target
+        """Schedule an asyncio task like ``MusicAssistant.create_task`` including task_id dedupe."""
+        _ = (eager_start, log_exceptions)
+        if task_id and (existing := self._tracked_tasks.get(task_id)) and not existing.done():
+            if abort_existing:
+                existing.cancel()
+            else:
+                if inspect.iscoroutine(target):
+                    target.close()
+                return existing
+        if inspect.iscoroutinefunction(target):
+            coro = target(*args, **kwargs)
+        elif inspect.iscoroutine(target):
+            coro = target
+        else:
+            raise RuntimeError("Function is not a coroutine or coroutine function")
         task = asyncio.create_task(coro)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+        if task_id:
+            self._tracked_tasks[task_id] = task
         return task
+
+    def call_later(
+        self,
+        delay: float,
+        target: Callable[..., Any],
+        *args: Any,
+        task_id: str | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """Record a debounced timer; a timer with the same ``task_id`` replaces the old one."""
+        assert task_id, "every call_later in the provider must be debounced by task_id"
+        self.timers[task_id] = FakeTimer(delay=delay, target=target, args=args, kwargs=kwargs)
+
+    async def fire_timer(self, task_id: str) -> None:
+        """Run a pending timer now, the way the event loop would once its delay expired."""
+        timer = self.timers.pop(task_id)
+        if inspect.iscoroutinefunction(timer.target):
+            await self.create_task(
+                timer.target, *timer.args, task_id=task_id, abort_existing=True, **timer.kwargs
+            )
+            return
+        timer.target(*timer.args, **timer.kwargs)
+
+    def cancel_timer(self, task_id: str) -> None:
+        """Cancel a pending timer like ``MusicAssistant.cancel_timer``."""
+        self.timers.pop(task_id, None)
+
+    def cancel_task(self, task_id: str) -> None:
+        """Cancel a tracked task like ``MusicAssistant.cancel_task``."""
+        if existing := self._tracked_tasks.pop(task_id, None):
+            existing.cancel()
+
+    async def load_provider_config(self, prov_conf: ProviderConfig) -> None:
+        """Record a provider (re)load requested by ``Provider.update_config``."""
+        self.load_provider_config_calls.append(prov_conf)
+
+    async def settle(self) -> None:
+        """Let scheduled callbacks and tasks run until nothing is left to do."""
+        for _ in range(20):
+            await asyncio.sleep(0)
+            if pending := [task for task in self._tasks if not task.done()]:
+                await asyncio.gather(*pending)
