@@ -1020,6 +1020,24 @@ async def test_stream_of_an_unloaded_instance_does_not_overwrite_newer_state(
     await _unload(world, new)
 
 
+async def test_resume_on_an_unloaded_instance_defers_to_the_playlog(tmp_path: Path) -> None:
+    """A resume that outlives a reload reports no provider position instead of failing."""
+    world = _world(tmp_path)
+    _add_playlist(world, "1", "Hörbücher", "pl-1")
+    book_id = _add_album(world, "alb", "Die Känguru-Chroniken", [400, 400])
+    old = await _create_provider(
+        world, values={CONF_REWIND_MODE: REWIND_MODE_FIXED, CONF_FIXED_REWIND_SECONDS: 10}
+    )
+    await _played(old, book_id, 500, _played_item(book_id, old.instance_id))
+    before = _state_file(world, old)["books"][book_id]
+
+    await _unload(world, old)
+    with pytest.raises(NotImplementedError):
+        await old.get_resume_position(book_id, MediaType.AUDIOBOOK)
+
+    assert _state_file(world, old)["books"][book_id] == before
+
+
 async def test_binding_change_counts_as_synced_only_after_a_complete_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

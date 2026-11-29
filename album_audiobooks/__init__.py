@@ -81,7 +81,7 @@ from .constants import (
     RewindConfig,
 )
 from .rewind import compute_resume_position
-from .state import StateStore
+from .state import StateStore, StateStoreClosedError
 from .streaming import build_stream_details, stream_audiobook_audio
 from .texts import with_texts
 
@@ -404,8 +404,9 @@ class AlbumAudiobooksProvider(MusicProvider):
         self._catalog = catalog
         self._catalog_complete = True
         self._retry_armed = False
-        # Only a run that got this far applied the bindings: a failed, cancelled or deferred
-        # run leaves the change owed to the next load.
+        # Only a run that got this far applied the bindings: after a failed, cancelled or
+        # deferred run the change stays owed until a later run of this instance completes or,
+        # failing that, until the next load compares the signatures again.
         if (signature := self._unsynced_bindings_signature) is not None:
             await self._state.record_source_bindings_signature(signature)
             self._unsynced_bindings_signature = None
@@ -534,9 +535,15 @@ class AlbumAudiobooksProvider(MusicProvider):
             self._read_rewind_config(),
         )
         if calc.rewound_target_ms is not None:
-            await self._state.record_rewind_anchor(
-                item_id, book.true_position_ms, calc.rewound_target_ms
-            )
+            try:
+                await self._state.record_rewind_anchor(
+                    item_id, book.true_position_ms, calc.rewound_target_ms
+                )
+            except StateStoreClosedError as err:
+                # A reload replaced this instance while the timeline was loading. Without a
+                # recorded anchor the rewound position would drift on the next pause, so MA
+                # resumes from its playlog instead.
+                raise NotImplementedError from err
         return (calc.fully_played, calc.resume_position_ms, calc.timestamp)
 
     def _source_binding(self, key: str) -> str:
