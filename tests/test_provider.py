@@ -873,7 +873,7 @@ async def test_multi_instance_distinct_and_shared_album_isolation(tmp_path: Path
 
 
 async def test_permanent_discovery_failures_do_not_hold_back_deletions(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Entries that can never resolve are skipped with a warning; transient ones hold deletions."""
     world = _world(tmp_path)
@@ -907,10 +907,22 @@ async def test_permanent_discovery_failures_do_not_hold_back_deletions(
 
     world.tidal.albums["flaky"] = world.tidal.albums["alb"]
     monkeypatch.setattr(world.tidal, "get_album", get_album)
+    caplog.clear()
     healthy = await world.mass.music.run_sync(provider)
     assert [item.item_id for item in healthy.items] == [book_id]
     assert healthy.skipped == []
     assert healthy.run_state.incomplete_media_types == set()
+    # The warning is the only trace of why a marked album is missing.
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == provider.logger.name and record.levelname == "WARNING"
+    ]
+    for source_ref in (orphan.uri, f"{TIDAL}://album/removed", "not-a-uri"):
+        assert sum(message.startswith(f"Skipping {source_ref}: ") for message in warnings) == 1, (
+            source_ref,
+            warnings,
+        )
 
 
 async def test_removed_source_no_longer_holds_back_deletions(

@@ -25,7 +25,11 @@ from music_assistant_models.enums import (
     StreamType,
     TaskStatus,
 )
-from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
+from music_assistant_models.errors import (
+    AudioError,
+    MediaNotFoundError,
+    ProviderUnavailableError,
+)
 from music_assistant_models.event import MassEvent
 from music_assistant_models.media_items import (
     Album,
@@ -46,6 +50,7 @@ from music_assistant.constants import (
     DEFAULT_PROVIDER_CONFIG_ENTRIES,
     PlaylistPlayableItem,
 )
+from music_assistant.controllers.streams.constants import STREAM_SLOT_WAIT_TIMEOUT
 from music_assistant.controllers.translations import TranslationController
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
@@ -1057,11 +1062,12 @@ class FakeStreamsAudio:
         seek_position: int = 0,
         filter_params: list[str] | None = None,
         chunk_seconds: float = 1.0,
-        source_wait_timeout: float | None = 60.0,
+        source_wait_timeout: float | None = STREAM_SLOT_WAIT_TIMEOUT,
     ) -> AsyncGenerator[bytes]:
         """Yield raw PCM bytes for ``streamdetails`` matching MA 2.10.14 signature."""
         _ = (filter_params, chunk_seconds, source_wait_timeout)
         self.get_media_stream_calls.append((streamdetails, pcm_format, seek_position))
+        bytes_sent = 0
         if self.custom_handler is not None:
             # The real stream closes its ffmpeg process when closed; aclosing forwards the close
             # to the handler at once instead of leaving it to garbage collection.
@@ -1070,12 +1076,16 @@ class FakeStreamsAudio:
             ) as handler_stream:
                 async for chunk in handler_stream:
                     yield chunk
-            return
-
-        provider = self.mass.get_provider(streamdetails.provider, return_unavailable=True)
-        if isinstance(provider, FakeUpstreamProvider):
-            for chunk in provider.pcm_streams.get(streamdetails.item_id, []):
-                yield chunk
+                    bytes_sent += len(chunk)
+        else:
+            provider = self.mass.get_provider(streamdetails.provider, return_unavailable=True)
+            if isinstance(provider, FakeUpstreamProvider):
+                for chunk in provider.pcm_streams.get(streamdetails.item_id, []):
+                    yield chunk
+                    bytes_sent += len(chunk)
+        if bytes_sent == 0:
+            # _get_media_stream ends a stream that delivered nothing with this error.
+            raise AudioError("No audio was received")
 
 
 class FakeStreamsController:

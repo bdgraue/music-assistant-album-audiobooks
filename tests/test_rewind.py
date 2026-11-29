@@ -294,3 +294,37 @@ def test_rewind_rejects_invalid_inputs(t0: datetime) -> None:
             total_duration_s=100,
             config=_cfg(),
         )
+
+
+def test_rewind_rejects_negative_seconds_and_window_and_a_naive_now(t0: datetime) -> None:
+    """Negative rewind seconds, a negative snap window, and a naive ``now`` fail explicitly."""
+    with pytest.raises(ValueError, match="fixed_seconds"):
+        select_rewind_seconds(10.0, _cfg(mode="fixed", fixed=-1))
+    for adaptive in (_cfg(short=-1), _cfg(medium=-1), _cfg(long=-1)):
+        with pytest.raises(ValueError, match="adaptive rewind seconds"):
+            select_rewind_seconds(10.0, adaptive)
+
+    with pytest.raises(ValueError, match="window_ms"):
+        apply_chapter_snap(603_000, 593_000, [0, 600_000], -1)
+    with pytest.raises(ValueError, match="chapter_snap_window_seconds"):
+        compute_resume_position(
+            0,
+            fully_played=False,
+            updated_at=t0,
+            now=t0,
+            chapter_starts_s=[0],
+            total_duration_s=100,
+            config=_cfg(window=-1),
+        )
+
+    naive_now = datetime(2026, 11, 29, 12, 0)  # noqa: DTZ001 - intentional naive test input
+    with pytest.raises(ValueError, match="timezone-aware"):
+        compute_resume_position(
+            0,
+            fully_played=False,
+            updated_at=t0,
+            now=naive_now,
+            chapter_starts_s=[0],
+            total_duration_s=100,
+            config=_cfg(),
+        )

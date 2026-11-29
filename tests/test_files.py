@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree as ET
 
-import pytest
 from music_assistant_models.provider import ProviderManifest
 
 from music_assistant import providers
@@ -87,7 +86,7 @@ def test_texts_are_valid() -> None:
 
 
 def test_every_config_key_has_strings() -> None:
-    """Every config key, rewind option, and error code has English and German UI strings."""
+    """Config keys, rewind options, error codes, manifest and setup step have both languages."""
     constants = importlib.import_module("album_audiobooks.constants")
     setup_keys: frozenset[str] = constants.SETUP_CONFIG_KEYS
     runtime_keys: frozenset[str] = constants.RUNTIME_CONFIG_KEYS
@@ -119,6 +118,12 @@ def test_every_config_key_has_strings() -> None:
             assert isinstance(errors[error_key], str)
             assert errors[error_key].strip()
 
+        # The community catalog check of 2.11 requires these keys.
+        assert payload["manifest"]["name"].strip(), f"{locale_name} manifest.name"
+        assert payload["manifest"]["description"].strip(), f"{locale_name} manifest.description"
+        assert payload["setup_flow"]["user"]["title"].strip(), f"{locale_name} setup_flow title"
+        assert payload["setup_flow"]["user"]["description"].strip(), f"{locale_name} setup_flow"
+
 
 def test_english_texts_live_only_in_strings_json() -> None:
     """No Python string literal of the provider repeats a text of strings.json."""
@@ -134,10 +139,7 @@ def test_english_texts_live_only_in_strings_json() -> None:
 
 def test_readme_keeps_latest_unpinned() -> None:
     """README keeps Docker instructions on :latest without pinning a fixed 2.10.14 image tag."""
-    readme = REPOSITORY / "README.md"
-    if not readme.exists():
-        pytest.skip("README.md is not created until Task 6")
-    content = readme.read_text(encoding="utf-8")
+    content = (REPOSITORY / "README.md").read_text(encoding="utf-8")
     assert "ghcr.io/music-assistant/server:latest" in content
     assert "ghcr.io/music-assistant/server:2.10.14" not in content
 
@@ -207,8 +209,7 @@ def _import_as_server_package(provider: Path, cwd: Path) -> subprocess.Completed
 def test_icon_only_draws() -> None:
     """The icon is a small SVG without scripts, event handlers or references out of the file."""
     path = PROVIDER / "icon.svg"
-    if not path.exists():
-        pytest.skip("the provider has no icon.svg")
+    assert path.is_file(), "the provider has no icon.svg"
     content = path.read_text(encoding="utf-8")
     assert len(content.encode()) <= MAX_ICON_BYTES, "the icon is larger than 5 KB"
     assert "<!" not in content.replace("<!--", ""), "the icon holds a declaration"

@@ -67,9 +67,6 @@ class _TrackablePcmStream:
     def __aiter__(self) -> AsyncGenerator[bytes]:
         return self._gen
 
-    async def __anext__(self) -> bytes:
-        return await anext(self._gen)
-
     async def aclose(self) -> None:
         await self._gen.aclose()
         self.closed = True

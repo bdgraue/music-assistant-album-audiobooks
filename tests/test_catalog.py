@@ -10,7 +10,7 @@ from typing import cast
 import pytest
 from music_assistant_models.auth import User, UserRole
 from music_assistant_models.enums import ImageType, MediaType
-from music_assistant_models.errors import MediaNotFoundError
+from music_assistant_models.errors import AudioError, MediaNotFoundError
 from music_assistant_models.media_items import (
     Album,
     Artist,
@@ -848,6 +848,9 @@ async def test_fakes_config_streams_and_poisoned_albums_tracks() -> None:
     details = await provider.get_stream_details("trk-1")
     chunks = [chunk async for chunk in mass.streams.audio.get_media_stream(details, PCM_FORMAT)]
     assert chunks == [b"pcm-a", b"pcm-b"]
+    provider.pcm_streams["trk-1"] = []
+    with pytest.raises(AudioError, match="No audio was received"):
+        _ = [chunk async for chunk in mass.streams.audio.get_media_stream(details, PCM_FORMAT)]
     with pytest.raises(MediaNotFoundError, match="Media file not found: 4"):
         await provider.get_stream_details("4")
 

@@ -540,6 +540,18 @@ async def test_cancelled_writer_background_os_error_rolls_back_and_allows_next_w
 
     monkeypatch.setattr(Path, "replace", fail_once_replace)
     caplog.set_level(logging.ERROR)
+    # The write's done callback rolls back and then logs the failure; waiting for the log
+    # record waits for the rollback without depending on the runner's speed.
+    write_failed = asyncio.Event()
+
+    class _SetOnError(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            if record.levelno >= logging.ERROR:
+                write_failed.set()
+
+    state_logger = logging.getLogger(StateStore.__module__)
+    handler = _SetOnError()
+    state_logger.addHandler(handler)
 
     task1 = asyncio.create_task(
         store.record_progress("t~1", 200_000, fully_played=False, updated_at=ts2)
@@ -550,7 +562,10 @@ async def test_cancelled_writer_background_os_error_rolls_back_and_allows_next_w
         await task1
 
     release.set()
-    await asyncio.sleep(0.02)
+    try:
+        await asyncio.wait_for(write_failed.wait(), timeout=5)
+    finally:
+        state_logger.removeHandler(handler)
 
     rolled_back = store.get_book("t~1")
     assert rolled_back is not None
