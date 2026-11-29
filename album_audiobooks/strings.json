@@ -1,0 +1,63 @@
+{
+  "manifest": {
+    "name": "Album Audiobooks",
+    "description": "Expose selected streaming or local albums as native audiobooks with chapters and configurable resume overlap."
+  },
+  "setup_flow": {
+    "user": {
+      "title": "Set up Album Audiobooks",
+      "description": "Choose a Music Assistant playlist or list album URIs whose albums should appear as native audiobooks with track chapters and configurable resume rewind."
+    }
+  },
+  "config_entries": {
+    "playlist_name": {
+      "label": "Audiobook playlist",
+      "description": "Name or URI of a Music Assistant playlist whose tracks mark albums to expose as audiobooks (default: Hörbücher)."
+    },
+    "album_uris": {
+      "label": "Album URIs",
+      "description": "Optional comma- or newline-separated album URIs (for example tidal--instance://album/12345 or library://album/42) to include directly."
+    },
+    "source_provider": {
+      "label": "Source provider instance ID",
+      "description": "Optional Music Assistant source provider instance ID to restrict album resolution when multiple household accounts exist."
+    },
+    "rewind_mode": {
+      "label": "Resume rewind mode",
+      "description": "How far playback rewinds when resuming an unfinished audiobook.",
+      "options": {
+        "off": "Off",
+        "fixed": "Fixed",
+        "adaptive": "Adaptive (based on pause duration)"
+      }
+    },
+    "fixed_rewind_seconds": {
+      "label": "Fixed rewind overlap (seconds)",
+      "description": "Number of seconds to rewind on resume when rewind mode is set to Fixed."
+    },
+    "adaptive_short_seconds": {
+      "label": "Short pause rewind (seconds)",
+      "description": "Seconds to rewind when resuming after a short pause under 2 minutes."
+    },
+    "adaptive_medium_seconds": {
+      "label": "Medium pause rewind (seconds)",
+      "description": "Seconds to rewind when resuming after a pause between 2 minutes and 1 hour."
+    },
+    "adaptive_long_seconds": {
+      "label": "Long pause rewind (seconds)",
+      "description": "Seconds to rewind when resuming after a pause of 1 hour or longer."
+    },
+    "snap_to_chapter_start": {
+      "label": "Snap to chapter start",
+      "description": "Snap the rewound resume position cleanly to the start of a chapter when near its boundary."
+    },
+    "chapter_snap_window_seconds": {
+      "label": "Chapter snap window (seconds)",
+      "description": "Maximum distance in seconds from a chapter boundary within which resume rewind snaps to that chapter's start."
+    }
+  },
+  "errors": {
+    "invalid_album_uris": "One or more album URIs are invalid. Enter valid Music Assistant album URIs (such as library://album/42 or provider://album/123).",
+    "reload_failed": "Failed to reload Album Audiobooks with the updated settings."
+  }
+}

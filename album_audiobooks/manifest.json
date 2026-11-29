@@ -1,0 +1,11 @@
+{
+  "type": "music",
+  "domain": "album_audiobooks",
+  "stage": "alpha",
+  "name": "Album Audiobooks",
+  "description": "Expose selected streaming or local albums as native audiobooks with chapters and configurable resume overlap.",
+  "codeowners": ["@bdgraue"],
+  "provides": ["audiobook"],
+  "requirements": [],
+  "multi_instance": true
+}

@@ -1,0 +1,63 @@
+{
+  "manifest": {
+    "name": "Album-Hörbücher",
+    "description": "Stellt ausgewählte Streaming- oder lokale Alben als native Hörbücher mit Kapiteln und konfigurierbarem Rücksprung beim Fortsetzen bereit."
+  },
+  "setup_flow": {
+    "user": {
+      "title": "Album-Hörbücher einrichten",
+      "description": "Wähle eine Music-Assistant-Playlist oder gib Album-URIs an, deren Alben als native Hörbücher mit Track-Kapiteln und konfigurierbarem Rücksprung erscheinen sollen."
+    }
+  },
+  "config_entries": {
+    "playlist_name": {
+      "label": "Hörbuch-Playlist",
+      "description": "Name oder URI einer Music-Assistant-Playlist, deren Titel Alben als Hörbücher markieren (Standard: Hörbücher)."
+    },
+    "album_uris": {
+      "label": "Album-URIs",
+      "description": "Optionale durch Komma oder Zeilenumbruch getrennte Album-URIs (z. B. tidal--instanz://album/12345 oder library://album/42) zur direkten Einbindung."
+    },
+    "source_provider": {
+      "label": "Quell-Provider-Instanz-ID",
+      "description": "Optionale Instanz-ID eines Music-Assistant-Quellproviders, um die Album-Auflösung bei mehreren Konten im Haushalt einzugrenzen."
+    },
+    "rewind_mode": {
+      "label": "Rücksprung-Modus beim Fortsetzen",
+      "description": "Legt fest, wie weit die Wiedergabe beim Fortsetzen eines angefangenen Hörbuchs zurückspringt.",
+      "options": {
+        "off": "Aus",
+        "fixed": "Fest",
+        "adaptive": "Adaptiv (nach Pausendauer)"
+      }
+    },
+    "fixed_rewind_seconds": {
+      "label": "Fester Rücksprung (Sekunden)",
+      "description": "Anzahl der Sekunden für den Rücksprung beim Fortsetzen im Modus „Fest“."
+    },
+    "adaptive_short_seconds": {
+      "label": "Rücksprung nach kurzer Pause (Sekunden)",
+      "description": "Sekunden für den Rücksprung nach einer kurzen Pause unter 2 Minuten."
+    },
+    "adaptive_medium_seconds": {
+      "label": "Rücksprung nach mittlerer Pause (Sekunden)",
+      "description": "Sekunden für den Rücksprung nach einer Pause zwischen 2 Minuten und 1 Stunde."
+    },
+    "adaptive_long_seconds": {
+      "label": "Rücksprung nach langer Pause (Sekunden)",
+      "description": "Sekunden für den Rücksprung nach einer Pause ab 1 Stunde."
+    },
+    "snap_to_chapter_start": {
+      "label": "Am Kapitelanfang einrasten",
+      "description": "Lässt den zurückgesprungenen Fortsetzpunkt sauber am Kapitelanfang einrasten, wenn er nahe an einer Kapitelgrenze liegt."
+    },
+    "chapter_snap_window_seconds": {
+      "label": "Einrastfenster am Kapitelanfang (Sekunden)",
+      "description": "Maximaler Abstand in Sekunden zu einer Kapitelgrenze, innerhalb dessen der Rücksprung auf den Kapitelanfang einrastet."
+    }
+  },
+  "errors": {
+    "invalid_album_uris": "Mindestens eine Album-URI ist ungültig. Gib gültige Music-Assistant-Album-URIs an (z. B. library://album/42 oder provider://album/123).",
+    "reload_failed": "Album-Hörbücher konnte mit den geänderten Einstellungen nicht neu geladen werden."
+  }
+}
