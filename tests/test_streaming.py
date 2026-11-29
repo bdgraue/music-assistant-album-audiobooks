@@ -241,6 +241,17 @@ def test_map_seek_position_unified_rounding_boundaries_and_eof_clamp() -> None:
     single_track = [TrackPlaybackSpec("t1", 10_400, 0)]
     assert map_seek_position(single_track, 10) == (0, 9)
 
+    # Rounded starts can leave a whole-second offset at the very end of a track, where the
+    # source has no audio left and MA raises "No audio was received".
+    track_end = [
+        TrackPlaybackSpec("t1", 500, 0),
+        TrackPlaybackSpec("t2", 1_000, 0),
+        TrackPlaybackSpec("t3", 1_000, 2),
+    ]
+    assert map_seek_position(track_end, 1) == (2, 0)
+    book_end = [TrackPlaybackSpec("t1", 500, 0), TrackPlaybackSpec("t2", 1_000, 0)]
+    assert map_seek_position(book_end, 1) == (1, 0)
+
     with pytest.raises(ValueError, match="empty"):
         map_seek_position([], 0)
     with pytest.raises(TypeError, match="integer"):

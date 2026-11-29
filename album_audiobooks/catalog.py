@@ -301,9 +301,11 @@ def sort_album_tracks(tracks: Sequence[Track]) -> list[Track]:
     """
     Return ``tracks`` sorted stably by ``(disc_number, track_number)``.
 
+    A track without disc number belongs to disc 1.
+
     :param tracks: Album track sequence returned by an upstream music provider.
     """
-    return sorted(tracks, key=lambda track: (track.disc_number or 0, track.track_number or 0))
+    return sorted(tracks, key=lambda track: (track.disc_number or 1, track.track_number or 0))
 
 
 def source_track_id(track: Track, source_instance: str) -> str:
@@ -515,8 +517,10 @@ def timeline_to_audiobook(
     images: UniqueList[MediaItemImage] | None = None
     if src_meta is not None and src_meta.images:
         images = UniqueList(src_meta.images)
-    elif timeline.tracks and timeline.tracks[0].image is not None:
-        images = UniqueList([timeline.tracks[0].image])
+    elif track_image := next(
+        (track.image for track in timeline.tracks if track.image is not None), None
+    ):
+        images = UniqueList([track_image])
 
     # MusicProvider.supported_artist_types defaults to {ArtistType.SINGER}, so MA sync
     # requires Audiobook.authors to contain plain strings rather than Artist objects.
@@ -758,7 +762,9 @@ async def _resolve_playlist_track_album(ctx: _DiscoveryContext, track: Track) ->
         return album_ref
 
     try:
-        album_provider = _track_album_provider(ctx.mass, resolved_track, album_ref.provider)
+        album_provider = _track_album_provider(
+            ctx.mass, resolved_track, album_ref.provider, own_instance=track.provider
+        )
     except MediaNotFoundError as err:
         ctx.skipped_items.append((track.uri, err))
         return None
@@ -771,7 +777,9 @@ async def _resolve_playlist_track_album(ctx: _DiscoveryContext, track: Track) ->
     )
 
 
-def _track_album_provider(mass: MusicAssistant, track: Track, album_provider: str) -> str:
+def _track_album_provider(
+    mass: MusicAssistant, track: Track, album_provider: str, *, own_instance: str
+) -> str:
     """
     Return the exact instance to fetch the album of ``track`` from.
 
@@ -780,8 +788,10 @@ def _track_album_provider(mass: MusicAssistant, track: Track, album_provider: st
     that domain maps the album in the library. The track's own instance is the one meant.
 
     :param mass: Music Assistant core instance.
-    :param track: Playlist track whose album is referenced.
+    :param track: Playlist track whose album is referenced, possibly as hydrated by MA.
     :param album_provider: ``provider`` of the track's album reference.
+    :param own_instance: ``provider`` of the playlist entry; hydration through
+        ``tracks.get`` answers from the library first, with ``provider`` ``"library"``.
     :raises MediaNotFoundError: If the reference names a domain of loaded providers and the
         track has no instance of it, or several, none of them the track's own.
     """
@@ -798,8 +808,8 @@ def _track_album_provider(mass: MusicAssistant, track: Track, album_provider: st
                 "instance of it"
             )
         return album_provider
-    if track.provider in domain_instances:
-        return track.provider
+    if own_instance in domain_instances:
+        return own_instance
     if len(domain_instances) == 1:
         return domain_instances.pop()
     raise MediaNotFoundError(

@@ -12,10 +12,11 @@ if TYPE_CHECKING:
 
 
 def _member(texts: object, name: str, where: str) -> object:
+    """Return ``texts[name]``; ``where`` is the dotted path of ``texts``, empty for the root."""
     if not isinstance(texts, dict):
-        raise TypeError(f"strings.json {where} must be a JSON object")
+        raise TypeError(f"strings.json {where or 'root'} must be a JSON object")
     if name not in texts:
-        raise KeyError(f"strings.json has no {where}.{name}")
+        raise KeyError(f"strings.json has no {f'{where}.{name}' if where else name}")
     return texts[name]
 
 
@@ -34,7 +35,7 @@ def _text(texts: object, name: str, where: str) -> str:
 _CONFIG_ENTRY_TEXTS: Final = _member(
     json.loads(Path(__file__).with_name("strings.json").read_text(encoding="utf-8")),
     "config_entries",
-    "root",
+    "",
 )
 
 

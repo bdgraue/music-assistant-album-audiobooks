@@ -177,7 +177,8 @@ def _parse_state_payload(raw_text: str) -> tuple[dict[str, BookState], str | Non
     if not isinstance(data, dict):
         raise TypeError("State root must be a JSON object")
     version = data.get("schema_version")
-    if isinstance(version, bool) or version != SCHEMA_VERSION:
+    # type() rather than isinstance(): bool is an int, and 1.0 == 1 would pass the comparison.
+    if type(version) is not int or version != SCHEMA_VERSION:
         raise ValueError(f"Unsupported schema_version: {version!r}")
     raw_books = data.get("books")
     if not isinstance(raw_books, dict):
@@ -233,6 +234,10 @@ def _clone_books(books: dict[str, BookState]) -> dict[str, BookState]:
     return {book_id: _clone_book(book) for book_id, book in books.items()}
 
 
+class StateStoreClosedError(RuntimeError):
+    """Raised when a closed ``StateStore`` is asked to change its file."""
+
+
 class StateStore:
     """Cancellation-safe, versioned atomic JSON store for audiobook provider state."""
 
@@ -249,6 +254,22 @@ class StateStore:
         self._persisted_signature: str | None = None
         self._lock = asyncio.Lock()
         self._inflight_write: asyncio.Task[None] | None = None
+        self._closed = False
+
+    async def close(self) -> None:
+        """
+        Finish a pending write and refuse every later change.
+
+        After a reload the new instance owns the file; a write from the old instance would
+        replace it with an older snapshot.
+        """
+        async with self._lock:
+            await self._drain_inflight_write_unlocked()
+            self._closed = True
+
+    def _raise_if_closed_unlocked(self) -> None:
+        if self._closed:
+            raise StateStoreClosedError(f"State store {self._path} is closed")
 
     async def load(self) -> None:
         """
@@ -313,7 +334,7 @@ class StateStore:
         }
 
     def get_source_bindings_signature(self) -> str | None:
-        """Return the signature of the source bindings of the last started sync, if recorded."""
+        """Return the signature of the source bindings of the last complete sync, if recorded."""
         return self._signature
 
     def get_confirmed_library_signature(self, book_id: str) -> str | None:
@@ -345,9 +366,12 @@ class StateStore:
         :param updated_at: Timezone-aware timestamp of this progress update.
         :param source_instance: Optional source provider instance identifier.
         :raises ValueError: If ``position_ms`` is negative or ``updated_at`` is naive.
+        :raises TypeError: If ``position_ms`` is not an integer or ``fully_played`` not a bool.
         """
         valid_book_id = _require_non_empty_str(book_id, "book_id")
         valid_position_ms = _require_strict_int(position_ms, "position_ms", minimum=0)
+        if not isinstance(fully_played, bool):
+            raise TypeError("fully_played must be a boolean")
         valid_updated_at = _require_utc_datetime(updated_at, "updated_at")
         valid_source = _require_optional_non_empty_str(source_instance, "source_instance")
 
@@ -363,9 +387,8 @@ class StateStore:
                 and book.rewind_target_ms is not None
                 and book.rewind_target_ms <= valid_position_ms < book.rewind_anchor_ms
             ):
-                # Pausing inside the rewind overlap retains the higher pre-rewind true position.
-                if book.true_position_ms is None:
-                    book.true_position_ms = book.rewind_anchor_ms
+                # Pausing inside the rewind overlap retains the higher pre-rewind true position,
+                # which an anchor always has (record_rewind_anchor requires progress).
                 return True
 
             book.true_position_ms = valid_position_ms
@@ -493,7 +516,7 @@ class StateStore:
 
     async def record_source_bindings_signature(self, signature: str) -> None:
         """
-        Persist the signature of the source bindings a library sync was started for.
+        Persist the signature of the source bindings the library is synced with.
 
         :param signature: Deterministic digest of the instance's source bindings.
         :raises ValueError: If ``signature`` is empty.
@@ -501,6 +524,7 @@ class StateStore:
         valid_signature = _require_non_empty_str(signature, "signature")
         async with self._lock:
             await self._drain_inflight_write_unlocked()
+            self._raise_if_closed_unlocked()
             if self._signature == valid_signature:
                 return
             await asyncio.to_thread(self._path.parent.mkdir, parents=True, exist_ok=True)
@@ -519,6 +543,7 @@ class StateStore:
             # Drain any in-flight write from a cancelled caller before mutating state so the
             # snapshot serialized next always supersedes what is currently being swapped on disk.
             await self._drain_inflight_write_unlocked()
+            self._raise_if_closed_unlocked()
             previous = self._books.get(book_id)
             candidate = _clone_book(previous) if previous is not None else BookState()
             if not mutator(candidate):

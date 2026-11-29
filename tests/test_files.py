@@ -162,6 +162,19 @@ def test_import_fails_on_a_text_missing_in_strings_json(tmp_path: Path) -> None:
     assert "config_entries.rewind_mode.options.adaptive" in result.stderr
 
 
+def test_import_names_a_missing_top_level_section_of_strings_json(tmp_path: Path) -> None:
+    """A missing top-level section is named by its own key, as it appears in the file."""
+    folder = tmp_path / DOMAIN
+    shutil.copytree(PROVIDER, folder, ignore=shutil.ignore_patterns("__pycache__"))
+    strings = _read_json(folder / "strings.json")
+    del strings["config_entries"]
+    (folder / "strings.json").write_text(json.dumps(strings), encoding="utf-8")
+
+    result = _import_as_server_package(folder, tmp_path)
+    assert result.returncode != 0
+    assert "KeyError: 'strings.json has no config_entries'" in result.stderr
+
+
 def _import_as_server_package(provider: Path, cwd: Path) -> subprocess.CompletedProcess[str]:
     """Import every module of ``provider`` in an isolated interpreter the way the server does."""
     # The server imports f".{domain}" from music_assistant.providers, so an absolute import of the

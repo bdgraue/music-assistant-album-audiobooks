@@ -954,6 +954,104 @@ async def test_removed_source_no_longer_holds_back_deletions(
     await _unload(world, provider)
 
 
+async def test_transient_discovery_failure_keeps_the_book_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A book whose URI fails for a moment stays in the catalog, as MA keeps its library row."""
+    world = _world(tmp_path)
+    _add_playlist(world, "1", "Hörbücher", "pl-1")
+    _add_album(world, "alb", "Die Känguru-Chroniken", [60])
+    flaky_book = _add_album(world, "zwei", "Qualityland", [60], playlist_builtin_id=None)
+    provider = await _create_provider(world, album_uris=f"{TIDAL}://album/zwei")
+    healthy = await world.mass.music.run_sync(provider)
+    assert flaky_book in {item.item_id for item in healthy.items}
+    get_album = world.tidal.get_album
+
+    async def _get_album(prov_album_id: str) -> Album:
+        if prov_album_id == "zwei":
+            raise ResourceTemporarilyUnavailable("Tidal answered 503")
+        return await get_album(prov_album_id)
+
+    monkeypatch.setattr(world.tidal, "get_album", _get_album)
+    flaky = await world.mass.music.run_sync(provider)
+    assert flaky.run_state.incomplete_media_types == {MediaType.AUDIOBOOK}
+    found = await provider.search("Qualityland", [MediaType.AUDIOBOOK])
+    assert [book.item_id for book in found.audiobooks] == [flaky_book]
+    monkeypatch.setattr(world.tidal, "get_album", get_album)
+    assert (await provider.get_audiobook(flaky_book)).item_id == flaky_book
+
+
+async def test_stream_of_an_unloaded_instance_does_not_overwrite_newer_state(
+    tmp_path: Path,
+) -> None:
+    """After a reload the old instance's stream drops its measurement instead of writing."""
+    world = _world(tmp_path)
+    _add_playlist(world, "1", "Hörbücher", "pl-1")
+    book_id = _add_album(world, "alb", "Die Känguru-Chroniken", [2, 2])
+    world.tidal.pcm_streams["alb-t1"] = [_pcm(1_000), _pcm(1_400)]
+    world.tidal.pcm_streams["alb-t2"] = [_pcm(2_000)]
+    old = await _create_provider(world)
+    await world.mass.music.run_sync(old, add_to_library=False)
+    streamdetails = await old.get_stream_details(book_id, MediaType.AUDIOBOOK)
+    old_stream = old.get_audio_stream(streamdetails, 0)
+    assert await anext(old_stream) == _pcm(1_000)
+
+    await _unload(world, old)
+    new = await _create_provider(world)
+    await _played(new, book_id, 1, _played_item(book_id, new.instance_id))
+    rest = [chunk async for chunk in old_stream]
+
+    assert rest == [_pcm(1_400), _pcm(2_000)]
+    book = _state_file(world, new)["books"][book_id]
+    assert book["true_position_ms"] == 1_000
+    assert book["measured_durations_ms"] == {}
+    await _unload(world, new)
+
+
+async def test_binding_change_counts_as_synced_only_after_a_complete_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed or deferred sync leaves a changed binding owed, so the next load syncs again."""
+    world = _world(tmp_path)
+    mass = world.mass
+    _add_playlist(world, "1", "Hörbücher", "pl-1")
+    _add_album(world, "alb", "Die Känguru-Chroniken", [60])
+    _add_album(world, "zwei", "Qualityland", [60], playlist_builtin_id=None)
+    uris = f"{TIDAL}://album/zwei"
+
+    def stored(provider: AlbumAudiobooksProvider) -> object:
+        return _state_file(world, provider)["source_bindings_signature"]
+
+    provider = await _create_provider(world)
+    first_signature = stored(provider)
+    await mass.music.run_sync(provider)
+    await _unload(world, provider)
+    provider = await _create_provider(world, album_uris=uris)
+    await mass.fire_timer(_only_timer(world))
+
+    def _database_locked(**_kwargs: Any) -> AsyncGenerator[Playlist]:
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(mass.music.playlists, "iter_library_items", _database_locked)
+    with pytest.raises(RuntimeError, match="database is locked"):
+        await mass.music.run_sync(provider)
+    assert stored(provider) == first_signature
+    monkeypatch.undo()
+
+    world.tidal.available = False
+    deferred = await mass.music.run_sync(provider)
+    assert deferred.run_state.incomplete_media_types == {MediaType.AUDIOBOOK}
+    assert stored(provider) == first_signature
+
+    await _unload(world, provider)
+    world.tidal.available = True
+    provider = await _create_provider(world, album_uris=uris)
+    _only_timer(world)
+    await mass.music.run_sync(provider)
+    assert stored(provider) not in (None, first_signature)
+    await _unload(world, provider)
+
+
 @pytest.mark.parametrize("role", [UserRole.ADMIN, UserRole.USER])
 async def test_sync_and_retry_ignore_the_provider_filter_of_the_session_user(
     tmp_path: Path, role: UserRole

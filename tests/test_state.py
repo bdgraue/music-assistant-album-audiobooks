@@ -185,6 +185,7 @@ async def test_confirmed_library_signature_roundtrip(tmp_path: Path) -> None:
         "{not valid json",
         json.dumps({"schema_version": 99, "books": {}}),
         json.dumps({"schema_version": True, "books": {}}),
+        json.dumps({"schema_version": 1.0, "books": {}}),
         json.dumps(
             {
                 "schema_version": SCHEMA_VERSION,
@@ -220,6 +221,26 @@ async def test_confirmed_library_signature_roundtrip(tmp_path: Path) -> None:
                     }
                 },
             }
+        ),
+        *(
+            json.dumps({"schema_version": SCHEMA_VERSION, "books": {"t~1": book}})
+            for book in (
+                # an anchor without its target
+                {
+                    "true_position_ms": 1_000,
+                    "updated_at": "2026-11-29T12:00:00+00:00",
+                    "rewind_anchor_ms": 1_000,
+                },
+                # an anchor without a true position
+                {"rewind_anchor_ms": 1_000, "rewind_target_ms": 500},
+                # a target behind its anchor
+                {
+                    "true_position_ms": 1_000,
+                    "updated_at": "2026-11-29T12:00:00+00:00",
+                    "rewind_anchor_ms": 1_000,
+                    "rewind_target_ms": 1_500,
+                },
+            )
         ),
         json.dumps(
             {"schema_version": SCHEMA_VERSION, "books": {}, "source_bindings_signature": ""}
@@ -405,6 +426,8 @@ async def test_invalid_mutator_inputs_fail_hard(tmp_path: Path) -> None:
         await store.record_progress("t~1", 100, fully_played=False, updated_at=naive_ts)
     with pytest.raises(ValueError, match="timezone-aware"):
         await store.mark_unplayed("t~1", naive_ts)
+    with pytest.raises(TypeError, match="fully_played"):
+        await store.record_progress("t~1", 100, fully_played=1, updated_at=utc_ts)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match=">= 1"):
         await store.record_measured_duration("t~1", "trk1", 0)
     with pytest.raises(ValueError, match=">= 1"):

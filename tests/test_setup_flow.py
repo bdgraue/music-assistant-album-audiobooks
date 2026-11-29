@@ -163,6 +163,35 @@ async def test_finish_setup_flow_error_reprompts_with_base_error() -> None:
     assert session.finish_calls == [submitted, submitted]
 
 
+async def test_repeated_finish_failure_without_key_reprompts_with_reload_failed(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A failure without translation key shows the reload_failed slug and logs the message."""
+    submitted: Submission = {
+        CONF_PLAYLIST_NAME: "Kinder",
+        CONF_ALBUM_URIS: "",
+        CONF_SOURCE_PROVIDER: "",
+    }
+    session = ScriptedSession(
+        [submitted, submitted, submitted],
+        finish_effects=[
+            SetupFlowError("Provider failed to load: disk full"),
+            SetupFlowError("Provider failed to load: disk still full"),
+        ],
+    )
+    await _run(session)
+
+    assert [call["errors"] for call in session.form_calls] == [
+        None,
+        {"base": "reload_failed"},
+        {"base": "reload_failed"},
+    ]
+    assert session.finish_calls == [submitted, submitted, submitted]
+    messages = [record.getMessage() for record in caplog.records if record.levelname == "WARNING"]
+    assert any("disk full" in message for message in messages)
+    assert any("disk still full" in message for message in messages)
+
+
 @pytest.mark.parametrize("locale", ["en", "de"])
 async def test_form_shows_the_strings_json_texts_on_2_10_14(locale: str) -> None:
     """The served form carries the English texts although 2.10.14 never loads strings.json."""

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import ConfigEntryType
@@ -24,6 +25,10 @@ from .texts import with_texts
 if TYPE_CHECKING:
     from music_assistant.models.setup_flow import SetupSession
 
+LOGGER: Final = logging.getLogger(__name__)
+# The form's errors carry translation slugs (models/setup_flow.py SetupSession.form), never a
+# message; this one is shown when the failure has no slug of its own.
+_RELOAD_FAILED: Final = "reload_failed"
 # Every field is optional: an empty playlist name means "no playlist source", so clearing
 # a field must remain submittable.
 SETUP_ENTRIES: tuple[ConfigEntry, ...] = tuple(
@@ -70,6 +75,7 @@ async def run_setup(session: SetupSession) -> None:
         try:
             await session.finish(setup_data)
         except SetupFlowError as err:
-            errors = {"base": err.translation_key or str(err)}
+            LOGGER.warning("Finishing the setup failed: %s", err)
+            errors = {"base": err.translation_key or _RELOAD_FAILED}
         else:
             return

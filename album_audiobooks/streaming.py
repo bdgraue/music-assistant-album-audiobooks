@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from music_assistant_models.enums import MediaType, StreamType
 from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
@@ -18,10 +19,12 @@ from .catalog import (
     load_book_timeline,
 )
 from .constants import DOMAIN, PCM_BYTES_PER_SECOND, PCM_FORMAT
-from .state import StateStore
+from .state import StateStore, StateStoreClosedError
 
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
+
+LOGGER: Final = logging.getLogger(__name__)
 
 
 def _require_non_empty_str(value: object, name: str) -> str:
@@ -127,6 +130,13 @@ def map_seek_position(
         else:
             break
     offset_s = max(0, clamped_seek_s - tracks[selected_index].start_s)
+    # A start rounded down and the next one rounded up can put a whole-second offset at or
+    # past the end of the track. The source then has no audio from there, and MA ends such a
+    # stream with "No audio was received"; the next track starts at that second instead.
+    if offset_s > 0 and offset_s * 1000 >= tracks[selected_index].duration_ms:
+        if selected_index + 1 < len(tracks):
+            return (selected_index + 1, 0)
+        offset_s = max(0, (tracks[selected_index].duration_ms - 1) // 1000)
     return (selected_index, offset_s)
 
 
@@ -301,9 +311,14 @@ async def stream_audiobook_audio(
             and yielded_bytes > 0
             and (measured_ms := bytes_to_measured_ms(yielded_bytes)) > 0
         ):
-            await state.record_measured_duration(
-                book_id,
-                spec.track_id,
-                measured_ms,
-                source_instance=source_instance,
-            )
+            try:
+                await state.record_measured_duration(
+                    book_id,
+                    spec.track_id,
+                    measured_ms,
+                    source_instance=source_instance,
+                )
+            except StateStoreClosedError:
+                # The instance was reloaded while this stream kept playing; the new instance
+                # measures the track the next time it plays to its end.
+                LOGGER.debug("Dropping the measurement of %s after an unload", spec.track_id)

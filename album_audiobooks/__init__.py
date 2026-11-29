@@ -290,7 +290,7 @@ class AlbumAudiobooksProvider(MusicProvider):
         self._awaited_sync_task_ids: frozenset[str] = frozenset()
         self._retry_armed = False
         self._retry_baseline: frozenset[str] = frozenset()
-        # Set while the current source bindings differ from those of the last started sync.
+        # Set while the current source bindings differ from those of the last complete sync.
         self._unsynced_bindings_signature: str | None = None
         self._unsubscribers: list[Callable[[], None]] = []
         self._resync_task_id = f"{DOMAIN}_resync_{self.instance_id}"
@@ -346,12 +346,13 @@ class AlbumAudiobooksProvider(MusicProvider):
 
     @override
     async def unload(self, is_removed: bool = False) -> None:
-        """Remove event listeners and cancel a pending resync."""
+        """Remove event listeners, cancel a pending resync and close the state store."""
         for unsubscribe in self._unsubscribers:
             unsubscribe()
         self._unsubscribers = []
         self.mass.cancel_timer(self._resync_task_id)
         self.mass.cancel_task(self._resync_task_id)
+        await self._state.close()
         await super().unload(is_removed)
 
     @override
@@ -359,9 +360,6 @@ class AlbumAudiobooksProvider(MusicProvider):
         """Yield the bound books; an unready source keeps the catalog and holds back deletions."""
         force_refresh = self._force_refresh_playlist
         self._force_refresh_playlist = False
-        if (signature := self._unsynced_bindings_signature) is not None:
-            await self._state.record_source_bindings_signature(signature)
-            self._unsynced_bindings_signature = None
         # Taken before discovery: a source that loads while this run works must still count
         # as gained for the retry, although its PROVIDERS_UPDATED arrives before it is armed.
         available_at_start = self._available_music_instances()
@@ -406,6 +404,11 @@ class AlbumAudiobooksProvider(MusicProvider):
         self._catalog = catalog
         self._catalog_complete = True
         self._retry_armed = False
+        # Only a run that got this far applied the bindings: a failed, cancelled or deferred
+        # run leaves the change owed to the next load.
+        if (signature := self._unsynced_bindings_signature) is not None:
+            await self._state.record_source_bindings_signature(signature)
+            self._unsynced_bindings_signature = None
 
     @override
     async def get_audiobook(self, prov_audiobook_id: str) -> Audiobook:
@@ -553,7 +556,7 @@ class AlbumAudiobooksProvider(MusicProvider):
         return hashlib.sha256(json.dumps(bindings).encode("utf-8")).hexdigest()
 
     async def _check_source_bindings(self) -> None:
-        """Remember source bindings that changed since the last started sync."""
+        """Remember source bindings that changed since the last complete sync."""
         # After a reconfigure MA reloads the provider and plans the next sync 12 h after the
         # last one (controllers/tasks/helpers.py get_task_schedule_delay), so a changed binding
         # would otherwise wait that long.
@@ -657,15 +660,17 @@ class AlbumAudiobooksProvider(MusicProvider):
                 None,
                 _as_provider_unavailable(SourceUnavailableError(result.deferred_reason)),
             )
+        deferred = result.deferred_reason is not None
         for source_ref, err in result.skipped_items:
             if isinstance(err, _PERMANENT_DISCOVERY_ERRORS):
                 # Reported with item_id None it would hold back deletions on every later sync,
                 # because the entry fails again each time.
                 self.logger.warning("Skipping %s: %s", source_ref, err)
                 continue
-            # A failed playlist entry or album URI cannot be tied to a book id.
+            # A failed playlist entry or album URI cannot be tied to a book id. MA then keeps
+            # every library row of this run, so the catalog keeps its books as well.
             self.report_skipped_sync_item(MediaType.AUDIOBOOK, None, err)
-        deferred = result.deferred_reason is not None
+            deferred = True
         if playlist_name and not result.playlist_provider_mappings and not deferred:
             self.logger.warning(
                 "Playlist %r not found; it contributes no audiobooks", playlist_name

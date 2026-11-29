@@ -1030,6 +1030,78 @@ async def test_timeline_takes_track_ids_of_the_exact_source_from_library_rows(
         )
 
 
+def test_tracks_without_disc_number_sort_as_disc_one() -> None:
+    """A track without disc number (0) belongs to disc 1 and keeps its place by track number."""
+    tracks = [
+        _with_order(_make_track("d2", "tidal--1", "Zwei-Eins"), 2, 1),
+        _with_order(_make_track("d1t3", "tidal--1", "Eins-Drei"), 1, 3),
+        _with_order(_make_track("none2", "tidal--1", "Ohne-Zwei"), 0, 2),
+        _with_order(_make_track("d1t1", "tidal--1", "Eins-Eins"), 1, 1),
+    ]
+    assert [track.item_id for track in sort_album_tracks(tracks)] == [
+        "d1t1",
+        "none2",
+        "d1t3",
+        "d2",
+    ]
+
+
+def test_cover_falls_back_to_the_first_track_that_has_an_image() -> None:
+    """An album without images takes the cover of its first track that has one."""
+    cover = MediaItemImage(type=ImageType.THUMB, path="cover.jpg", provider="tidal--1")
+    album = _make_album("alb-1", "tidal--1", "Buch")
+    first = _with_order(_make_track("t1", "tidal--1", "Eins"), 1, 1)
+    second = _with_order(_make_track("t2", "tidal--1", "Zwei"), 1, 2)
+    second.metadata.images = UniqueList([cover])
+    timeline = build_timeline_from_tracks("tidal--1", "alb-1", album, [first, second], {})
+
+    book = timeline_to_audiobook("album_audiobooks--1", "tidal--1~alb-1", timeline)
+    assert list(book.metadata.images or []) == [cover]
+
+
+async def test_hydrated_library_track_resolves_its_album_on_the_playlist_tracks_instance() -> None:
+    """A playlist track without album that MA serves as a library row keeps its own instance."""
+    mass = FakeMass()
+    builtin = FakeUpstreamProvider(mass, "builtin", "builtin", is_streaming_provider=False)
+    tidal_a = FakeUpstreamProvider(mass, "tidal--a", "tidal")
+    tidal_b = FakeUpstreamProvider(mass, "tidal--b", "tidal")
+    for provider in (builtin, tidal_a, tidal_b):
+        mass.register_provider(provider)
+    tidal_b.albums["alb-1"] = _make_album("alb-1", "tidal--b", "Buch")
+    mass.music.playlists.library_playlists = [
+        Playlist(
+            item_id="1",
+            provider="library",
+            name="Hörbücher",
+            provider_mappings={_mapping("pl-b", "builtin", "builtin")},
+        )
+    ]
+    mass.music.playlists.playlist_items[("builtin", "pl-b")] = [
+        _make_track("trk-1", "tidal--b", "Eins")
+    ]
+    # tracks.get answers from the library first: a row that both accounts map, whose album
+    # reference names the domain only.
+    library_row = _make_track(
+        "5",
+        "library",
+        "Eins",
+        album=ItemMapping(
+            item_id="alb-1", provider="tidal", name="Buch", media_type=MediaType.ALBUM
+        ),
+    )
+    library_row.provider_mappings = {
+        _mapping("trk-1", "tidal", "tidal--a"),
+        _mapping("trk-1", "tidal", "tidal--b"),
+    }
+    mass.music.tracks.library_tracks.append(library_row)
+
+    res = await discover_source_albums(
+        mass.as_mass(), playlist_name="Hörbücher", album_uris_raw="", source_provider_filter=""
+    )
+    assert [album.book_id for album in res.albums] == ["tidal--b~alb-1"]
+    assert res.skipped_items == []
+
+
 async def test_discovery_reads_the_same_playlist_and_sources_for_every_session_user() -> None:
     """Neither the playlist mapping read nor a share URI's source depend on the user filter."""
     mass = FakeMass()
