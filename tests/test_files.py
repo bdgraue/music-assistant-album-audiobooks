@@ -3,6 +3,8 @@
 import importlib
 import json
 import re
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree as ET
@@ -124,6 +126,36 @@ def test_readme_keeps_latest_unpinned() -> None:
     content = readme.read_text(encoding="utf-8")
     assert "ghcr.io/music-assistant/server:latest" in content
     assert "ghcr.io/music-assistant/server:2.10.14" not in content
+
+
+def test_modules_import_as_server_provider_package(tmp_path: Path) -> None:
+    """Every module imports when the server loads the folder as music_assistant.providers.<domain>."""
+    # The server imports f".{domain}" from music_assistant.providers, so an absolute import of the
+    # repository package name only works in this checkout. An isolated interpreter started outside
+    # the repository has no such package on sys.path, which is the situation inside the container.
+    script = (
+        "import importlib, importlib.util, sys\n"
+        f"name = 'music_assistant.providers.{DOMAIN}'\n"
+        f"folder = {str(PROVIDER)!r}\n"
+        "spec = importlib.util.spec_from_file_location(\n"
+        "    name, folder + '/__init__.py', submodule_search_locations=[folder]\n"
+        ")\n"
+        "module = importlib.util.module_from_spec(spec)\n"
+        "sys.modules[name] = module\n"
+        "spec.loader.exec_module(module)\n"
+        f"for sub in {sorted(p.stem for p in PROVIDER.glob('*.py') if p.stem != '__init__')!r}:\n"
+        "    importlib.import_module(f'{name}.{sub}')\n"
+        "assert callable(module.setup)\n"
+        "assert module.SUPPORTED_FEATURES\n"
+    )
+    result = subprocess.run(  # noqa: S603 - fixed interpreter and script built above
+        [sys.executable, "-I", "-c", script],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_icon_only_draws() -> None:

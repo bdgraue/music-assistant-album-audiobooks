@@ -11,14 +11,14 @@ from music_assistant_models.enums import MediaType, StreamType
 from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
 from music_assistant_models.streamdetails import StreamDetails
 
-from album_audiobooks.catalog import (
+from .catalog import (
     SourceUnavailableError,
     TrackPlaybackSpec,
     get_exact_music_provider,
     load_book_timeline,
 )
-from album_audiobooks.constants import DOMAIN, PCM_BYTES_PER_SECOND, PCM_FORMAT
-from album_audiobooks.state import StateStore
+from .constants import DOMAIN, PCM_BYTES_PER_SECOND, PCM_FORMAT
+from .state import StateStore
 
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant

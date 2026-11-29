@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from album_audiobooks.constants import (
+from .constants import (
     ADAPTIVE_LONG_THRESHOLD_SECONDS,
     ADAPTIVE_SHORT_THRESHOLD_SECONDS,
     REWIND_MODE_ADAPTIVE,

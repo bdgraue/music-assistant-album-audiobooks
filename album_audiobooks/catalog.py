@@ -32,10 +32,11 @@ from music_assistant_models.media_items import (
     UniqueList,
 )
 
-from album_audiobooks.constants import BOOK_ID_SEPARATOR, DOMAIN
-from album_audiobooks.state import StateStore
 from music_assistant.constants import PlaylistPlayableItem
 from music_assistant.helpers.uri import parse_uri
+
+from .constants import BOOK_ID_SEPARATOR, DOMAIN
+from .state import StateStore
 
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
