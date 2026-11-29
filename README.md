@@ -31,8 +31,10 @@ Two ways, which can be combined:
   by default named `Hörbücher`. The name is matched without regard to case; if several playlists
   share it, a playlist of Music Assistant's built-in provider wins. Instead of a name you can enter
   a playlist URI such as `tidal--abc123://playlist/12345`.
-- **Album URIs.** List album URIs directly, separated by commas or line breaks, for example
-  `tidal--abc123://album/12345` or `library://album/42`.
+- **Album URIs.** List album URIs directly, for example `tidal--abc123://album/12345` or
+  `library://album/42`. The setup form field is a single line, so separate several URIs with
+  commas there. Line breaks are accepted as separators too, but only a value sent through Music
+  Assistant's API can contain them.
 
 Adding or removing an album in a Music Assistant playlist, or creating, renaming or deleting the
 playlist, requests a sync of the audiobooks about two seconds later; if a sync is already running,
@@ -120,8 +122,9 @@ this is how Music Assistant treats any item available from more than one source.
 - **Resume overlap applies when playback is started on the book**: from Continue Listening, the
   play button of the audiobook, or Home Assistant's `music_assistant.play_media`.
 - **Choosing a chapter** in the chapter list skips the resume calculation. Music Assistant
-  subtracts 500 ms from the chapter start and rounds down to whole seconds, so playback begins
-  one second before the chapter.
+  subtracts 500 ms from the chapter start and rounds down to whole seconds. Chapter starts are
+  themselves whole seconds rounded from the real track lengths, so playback begins up to about
+  two seconds before the chapter's first track, never after it; a test on 2.10.14 measured 1.4 s.
 - **Pressing play on a player whose queue is still parked on the book** continues from the
   position the queue remembered and does not ask this provider; the resume overlap does not
   apply. Start the book again from Continue Listening or the audiobook view to get it.
