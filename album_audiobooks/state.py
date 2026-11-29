@@ -217,10 +217,14 @@ def _atomic_write_sync(path: Path, payload: str) -> None:
         raise
 
 
-def _consume_task_exception(task: asyncio.Task[None]) -> None:
-    """Retrieve exceptions from backgrounded shielded write tasks to avoid GC warnings."""
-    if not task.cancelled():
-        task.exception()
+def _clone_book(book: BookState) -> BookState:
+    """Return a defensive copy of a ``BookState`` with an isolated durations dict."""
+    return replace(book, measured_durations_ms=dict(book.measured_durations_ms))
+
+
+def _clone_books(books: dict[str, BookState]) -> dict[str, BookState]:
+    """Return a deep defensive copy of a book-state mapping."""
+    return {book_id: _clone_book(book) for book_id, book in books.items()}
 
 
 class StateStore:
@@ -234,6 +238,7 @@ class StateStore:
         """
         self._path = path
         self._books: dict[str, BookState] = {}
+        self._persisted_books: dict[str, BookState] = {}
         self._lock = asyncio.Lock()
         self._inflight_write: asyncio.Task[None] | None = None
 
@@ -247,12 +252,11 @@ class StateStore:
             await self._drain_inflight_write_unlocked()
             try:
                 raw_text = await asyncio.to_thread(self._path.read_text, "utf-8")
+                self._books = _parse_state_payload(raw_text)
             except FileNotFoundError:
                 self._books = {}
+                self._persisted_books = {}
                 return
-
-            try:
-                self._books = _parse_state_payload(raw_text)
             except ValueError, TypeError:
                 backup_name = f"{self._path.name}.corrupt-{int(time.time())}-{uuid4().hex[:6]}"
                 backup_path = self._path.with_name(backup_name)
@@ -264,6 +268,8 @@ class StateStore:
                 await asyncio.to_thread(self._path.rename, backup_path)
                 self._books = {}
 
+            self._persisted_books = _clone_books(self._books)
+
     def get_book(self, book_id: str) -> BookState | None:
         """
         Return a defensive copy of persisted state for ``book_id``, or ``None`` if absent.
@@ -273,7 +279,7 @@ class StateStore:
         book = self._books.get(book_id)
         if book is None:
             return None
-        return replace(book, measured_durations_ms=dict(book.measured_durations_ms))
+        return _clone_book(book)
 
     def get_measured_durations(self, book_id: str) -> dict[str, int]:
         """
@@ -480,23 +486,18 @@ class StateStore:
             # snapshot serialized next always supersedes what is currently being swapped on disk.
             await self._drain_inflight_write_unlocked()
             previous = self._books.get(book_id)
-            candidate = (
-                replace(previous, measured_durations_ms=dict(previous.measured_durations_ms))
-                if previous is not None
-                else BookState()
-            )
+            candidate = _clone_book(previous) if previous is not None else BookState()
             if not mutator(candidate):
                 return
 
-            self._books[book_id] = candidate
-            try:
-                await self._write_unlocked()
-            except OSError:
-                if previous is None:
-                    self._books.pop(book_id, None)
-                else:
-                    self._books[book_id] = previous
-                raise
+            # Ensure parent directory exists before mutating in-memory state so cancellation
+            # or OS errors during mkdir never leave unpersisted changes in ``self._books``.
+            await asyncio.to_thread(self._path.parent.mkdir, parents=True, exist_ok=True)
+            snapshot_books = _clone_books(self._books)
+            snapshot_books[book_id] = candidate
+            payload = _serialize_state_payload(snapshot_books)
+            self._books[book_id] = _clone_book(candidate)
+            await self._write_unlocked(snapshot_books, payload)
 
     async def _drain_inflight_write_unlocked(self) -> None:
         """Await any backgrounded shielded write from a previously cancelled caller."""
@@ -505,27 +506,47 @@ class StateStore:
             try:
                 await asyncio.shield(inflight)
             except OSError:
-                if inflight.done() and self._inflight_write is inflight:
-                    self._inflight_write = None
-                    LOGGER.debug(
-                        "Prior shielded state write failed before next operation",
-                        exc_info=True,
-                    )
-                else:
+                if not inflight.done():
                     raise
-            else:
+                self._books = _clone_books(self._persisted_books)
+            finally:
                 if inflight.done() and self._inflight_write is inflight:
                     self._inflight_write = None
 
-    async def _write_unlocked(self) -> None:
-        """Persist current in-memory state via a single-flight shielded thread write."""
-        await asyncio.to_thread(self._path.parent.mkdir, parents=True, exist_ok=True)
-        payload = _serialize_state_payload(self._books)
+    async def _write_unlocked(
+        self,
+        snapshot_books: dict[str, BookState],
+        payload: str,
+    ) -> None:
+        """Persist ``snapshot_books`` via a single-flight shielded thread write."""
+        caller_awaiting = True
         write_task = asyncio.create_task(asyncio.to_thread(_atomic_write_sync, self._path, payload))
-        write_task.add_done_callback(_consume_task_exception)
+
+        def _on_write_done(task: asyncio.Task[None]) -> None:
+            if self._inflight_write is task:
+                self._inflight_write = None
+            if task.cancelled():
+                self._books = _clone_books(self._persisted_books)
+                return
+            exc = task.exception()
+            if exc is None:
+                self._persisted_books = snapshot_books
+                return
+            self._books = _clone_books(self._persisted_books)
+            if not caller_awaiting:
+                LOGGER.error(
+                    "Background state write to %s failed after caller cancellation: %s",
+                    self._path,
+                    exc,
+                )
+
+        write_task.add_done_callback(_on_write_done)
         self._inflight_write = write_task
         try:
             await asyncio.shield(write_task)
+        except BaseException:
+            caller_awaiting = False
+            raise
         finally:
             if write_task.done() and self._inflight_write is write_task:
                 self._inflight_write = None

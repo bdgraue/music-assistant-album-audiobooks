@@ -360,3 +360,186 @@ async def test_invalid_mutator_inputs_fail_hard(tmp_path: Path) -> None:
     await store.record_progress("t~1", 500, fully_played=False, updated_at=utc_ts)
     with pytest.raises(ValueError, match="cannot exceed"):
         await store.record_rewind_anchor("t~1", 500, 600)
+
+
+async def test_corrupt_non_utf8_bytes_triggers_backup_and_empty_reset(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Invalid UTF-8 bytes in state file are backed up as corrupt and reset store to empty."""
+    path = tmp_path / "inst.json"
+    bad_bytes = b"\xff\xfe\x00\x80"
+    path.write_bytes(bad_bytes)
+    caplog.set_level(logging.ERROR)
+
+    store = StateStore(path)
+    await store.load()
+
+    assert store.get_book("t~1") is None
+    assert not path.exists()
+    backups = list(tmp_path.glob("inst.json.corrupt-*"))
+    assert len(backups) == 1
+    assert backups[0].read_bytes() == bad_bytes
+    assert any(rec.levelno >= logging.ERROR for rec in caplog.records)
+
+
+async def test_cancelled_during_mkdir_rolls_back_in_memory_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling a mutator while creating parent directories leaves no phantom memory state."""
+    path = tmp_path / "inst.json"
+    ts1 = datetime(2026, 11, 29, 12, 0, tzinfo=UTC)
+    ts2 = ts1 + timedelta(seconds=10)
+
+    store = StateStore(path)
+    await store.load()
+    await store.record_progress("t~1", 100_000, fully_played=False, updated_at=ts1)
+
+    loop = asyncio.get_running_loop()
+    mkdir_entered = asyncio.Event()
+    release_mkdir = threading.Event()
+    real_mkdir = Path.mkdir
+
+    def slow_mkdir(
+        self: Path,
+        mode: int = 0o777,
+        *,
+        parents: bool = False,
+        exist_ok: bool = False,
+    ) -> None:
+        if self == path.parent:
+            loop.call_soon_threadsafe(mkdir_entered.set)
+            release_mkdir.wait(timeout=5)
+        real_mkdir(self, mode=mode, parents=parents, exist_ok=exist_ok)
+
+    monkeypatch.setattr(Path, "mkdir", slow_mkdir)
+
+    task = asyncio.create_task(
+        store.record_progress("t~2", 200_000, fully_played=False, updated_at=ts2)
+    )
+    await mkdir_entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    release_mkdir.set()
+
+    assert store.get_book("t~2") is None
+    t1 = store.get_book("t~1")
+    assert t1 is not None
+    assert t1.true_position_ms == 100_000
+
+
+async def test_cancelled_writer_background_os_error_rolls_back_and_allows_next_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Background OSError after caller cancellation rolls back memory and logs error."""
+    path = tmp_path / "inst.json"
+    ts1 = datetime(2026, 11, 29, 12, 0, tzinfo=UTC)
+    ts2 = ts1 + timedelta(seconds=10)
+    ts3 = ts2 + timedelta(seconds=10)
+
+    store = StateStore(path)
+    await store.load()
+    await store.record_progress("t~1", 100_000, fully_played=False, updated_at=ts1)
+
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = threading.Event()
+    real_replace = Path.replace
+    fail_next = True
+
+    def fail_once_replace(self: Path, target: Path) -> Path:
+        nonlocal fail_next
+        if fail_next:
+            fail_next = False
+            loop.call_soon_threadsafe(entered.set)
+            release.wait(timeout=5)
+            raise OSError("delayed disk failure")
+        return real_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", fail_once_replace)
+    caplog.set_level(logging.ERROR)
+
+    task1 = asyncio.create_task(
+        store.record_progress("t~1", 200_000, fully_played=False, updated_at=ts2)
+    )
+    await entered.wait()
+    task1.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task1
+
+    release.set()
+    await asyncio.sleep(0.02)
+
+    rolled_back = store.get_book("t~1")
+    assert rolled_back is not None
+    assert rolled_back.true_position_ms == 100_000
+    assert any(rec.levelno >= logging.ERROR for rec in caplog.records)
+
+    await store.record_progress("t~1", 300_000, fully_played=False, updated_at=ts3)
+    reloaded = StateStore(path)
+    await reloaded.load()
+    persisted = reloaded.get_book("t~1")
+    assert persisted is not None
+    assert persisted.true_position_ms == 300_000
+
+
+async def test_drain_clears_inflight_write_on_non_os_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-OSError in a backgrounded write never permanently wedges subsequent writes."""
+    path = tmp_path / "inst.json"
+    ts1 = datetime(2026, 11, 29, 12, 0, tzinfo=UTC)
+    ts2 = ts1 + timedelta(seconds=10)
+    ts3 = ts2 + timedelta(seconds=10)
+
+    store = StateStore(path)
+    await store.load()
+    await store.record_progress("t~1", 100_000, fully_played=False, updated_at=ts1)
+
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = threading.Event()
+    real_replace = Path.replace
+    crash_next = True
+
+    def crash_once_replace(self: Path, target: Path) -> Path:
+        nonlocal crash_next
+        if crash_next:
+            crash_next = False
+            loop.call_soon_threadsafe(entered.set)
+            release.wait(timeout=5)
+            raise RuntimeError("unexpected replace bug")
+        return real_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", crash_once_replace)
+
+    task1 = asyncio.create_task(
+        store.record_progress("t~1", 200_000, fully_played=False, updated_at=ts2)
+    )
+    await entered.wait()
+    task1.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task1
+
+    task2 = asyncio.create_task(
+        store.record_progress("t~1", 300_000, fully_played=False, updated_at=ts3)
+    )
+    await asyncio.sleep(0.02)
+    release.set()
+    with pytest.raises(RuntimeError, match="unexpected replace bug"):
+        await task2
+
+    # StateStore must remain unwedged and preserve persisted 100_000 before task3 succeeds.
+    rolled_back = store.get_book("t~1")
+    assert rolled_back is not None
+    assert rolled_back.true_position_ms == 100_000
+
+    await store.record_progress("t~1", 300_000, fully_played=False, updated_at=ts3)
+    final = store.get_book("t~1")
+    assert final is not None
+    assert final.true_position_ms == 300_000
