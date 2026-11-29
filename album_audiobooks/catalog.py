@@ -740,12 +740,54 @@ async def _resolve_playlist_track_album(ctx: _DiscoveryContext, track: Track) ->
     if isinstance(album_ref, Album) and album_ref.provider_mappings:
         return album_ref
 
+    try:
+        album_provider = _track_album_provider(ctx.mass, resolved_track, album_ref.provider)
+    except MediaNotFoundError as err:
+        ctx.skipped_items.append((track.uri, err))
+        return None
     return await _get_item_guarded(
         ctx,
         ctx.mass.music.albums.get,
         album_ref.item_id,
-        album_ref.provider,
+        album_provider,
         error_uri=track.uri,
+    )
+
+
+def _track_album_provider(mass: MusicAssistant, track: Track, album_provider: str) -> str:
+    """
+    Return the exact instance to fetch the album of ``track`` from.
+
+    A builtin playlist entry names its album by provider domain only (2.10.14
+    ``helpers/playlists.py`` ``_construct_track``), which MA resolves to whichever instance of
+    that domain maps the album in the library. The track's own instance is the one meant.
+
+    :param mass: Music Assistant core instance.
+    :param track: Playlist track whose album is referenced.
+    :param album_provider: ``provider`` of the track's album reference.
+    :raises MediaNotFoundError: If the reference names a domain of loaded providers and the
+        track has no instance of it, or several, none of them the track's own.
+    """
+    domain_instances = {
+        mapping.provider_instance
+        for mapping in track.provider_mappings
+        if mapping.provider_domain == album_provider and mapping.provider_instance != album_provider
+    }
+    if not domain_instances:
+        named = mass.get_provider(album_provider, return_unavailable=True)
+        if named is not None and named.instance_id != album_provider:
+            raise MediaNotFoundError(
+                f"Track {track.uri!r} names album provider {album_provider!r} and has no "
+                "instance of it"
+            )
+        return album_provider
+    if track.provider in domain_instances:
+        return track.provider
+    if len(domain_instances) == 1:
+        return domain_instances.pop()
+    raise MediaNotFoundError(
+        f"Track {track.uri!r} names album provider {album_provider!r} and has several "
+        f"instances of it: {sorted(domain_instances)}"
     )
 
 

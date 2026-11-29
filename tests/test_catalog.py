@@ -1009,3 +1009,138 @@ async def test_timeline_takes_track_ids_of_the_exact_source_from_library_rows(
         build_timeline_from_tracks(
             "filesystem_local--fs1", "Kling/Buch", fs1.albums["Kling/Buch"], rows, {}
         )
+
+
+async def test_playlist_album_reference_by_domain_resolves_on_the_tracks_own_instance() -> None:
+    """A domain-only album reference resolves on the playlist track's instance, not a sibling."""
+    mass = FakeMass()
+    builtin = FakeUpstreamProvider(mass, "builtin", "builtin", is_streaming_provider=False)
+    fs1 = FakeUpstreamProvider(
+        mass, "filesystem_local--fs1", "filesystem_local", is_streaming_provider=False
+    )
+    fs2 = FakeUpstreamProvider(
+        mass, "filesystem_local--fs2", "filesystem_local", is_streaming_provider=False
+    )
+    for provider in (builtin, fs1, fs2):
+        mass.register_provider(provider)
+    # fs1 imports into the library, fs2 does not: only fs1 maps the library album.
+    mass.music.albums.library_albums.append(
+        _make_album(
+            "7",
+            "library",
+            "Buch",
+            mappings={_mapping("Kling/Buch", "filesystem_local", "filesystem_local--fs1")},
+        )
+    )
+    fs2.albums["Kling/Buch"] = _make_album("Kling/Buch", "filesystem_local--fs2", "Buch")
+    mass.music.playlists.library_playlists = [
+        Playlist(
+            item_id="1",
+            provider="library",
+            name="Hörbücher",
+            provider_mappings={_mapping("pl-b", "builtin", "builtin")},
+        )
+    ]
+    # helpers/playlists.py _construct_track: the track carries its instance, the album
+    # reference only the album's provider_domain.
+    mass.music.playlists.playlist_items[("builtin", "pl-b")] = [
+        _make_track(
+            "Kling/Buch/02.flac",
+            "filesystem_local--fs2",
+            "Zwei",
+            album=ItemMapping(
+                item_id="Kling/Buch",
+                provider="filesystem_local",
+                name="Buch",
+                media_type=MediaType.ALBUM,
+            ),
+        )
+    ]
+    fs2_book = ResolvedSourceAlbum(
+        book_id="filesystem_local--fs2~Kling/Buch",
+        source_instance="filesystem_local--fs2",
+        source_album_id="Kling/Buch",
+    )
+
+    for source_filter in ("", "filesystem_local--fs2"):
+        res = await discover_source_albums(
+            mass.as_mass(),
+            playlist_name="Hörbücher",
+            album_uris_raw="",
+            source_provider_filter=source_filter,
+        )
+        assert res.albums == [fs2_book]
+        assert res.deferred_reason is None
+        assert res.skipped_items == []
+    assert mass.music.albums.get_calls == [
+        ("Kling/Buch", "filesystem_local--fs2", False),
+        ("Kling/Buch", "filesystem_local--fs2", False),
+    ]
+
+    # The track's own instance being offline defers instead of resolving on fs1.
+    fs2.available = False
+    res = await discover_source_albums(
+        mass.as_mass(),
+        playlist_name="Hörbücher",
+        album_uris_raw="",
+        source_provider_filter="",
+    )
+    assert res.albums == []
+    assert res.deferred_reason is not None
+    assert "filesystem_local--fs2" in res.deferred_reason
+    assert len(mass.music.albums.get_calls) == 2
+
+    # A library track on both instances leaves no single instance to resolve the album on.
+    fs2.available = True
+    shared = _make_track(
+        "3",
+        "library",
+        "Drei",
+        album=ItemMapping(
+            item_id="Kling/Buch",
+            provider="filesystem_local",
+            name="Buch",
+            media_type=MediaType.ALBUM,
+        ),
+    )
+    shared.provider_mappings = {
+        _mapping("Kling/Buch/03.flac", "filesystem_local", "filesystem_local--fs1"),
+        _mapping("Kling/Buch/03.flac", "filesystem_local", "filesystem_local--fs2"),
+    }
+    mass.music.playlists.playlist_items[("builtin", "pl-b")] = [shared]
+    res = await discover_source_albums(
+        mass.as_mass(),
+        playlist_name="Hörbücher",
+        album_uris_raw="",
+        source_provider_filter="",
+    )
+    assert res.albums == []
+    [(skipped_uri, skipped_err)] = res.skipped_items
+    assert skipped_uri == shared.uri
+    assert isinstance(skipped_err, MediaNotFoundError)
+    assert len(mass.music.albums.get_calls) == 2
+
+    # A domain the track has no instance of would resolve on any instance of it.
+    foreign = _make_track(
+        "trk-9",
+        "tidal--1",
+        "Neun",
+        album=ItemMapping(
+            item_id="Kling/Buch",
+            provider="filesystem_local",
+            name="Buch",
+            media_type=MediaType.ALBUM,
+        ),
+    )
+    mass.music.playlists.playlist_items[("builtin", "pl-b")] = [foreign]
+    res = await discover_source_albums(
+        mass.as_mass(),
+        playlist_name="Hörbücher",
+        album_uris_raw="",
+        source_provider_filter="",
+    )
+    assert res.albums == []
+    [(skipped_uri, skipped_err)] = res.skipped_items
+    assert skipped_uri == foreign.uri
+    assert isinstance(skipped_err, MediaNotFoundError)
+    assert len(mass.music.albums.get_calls) == 2
