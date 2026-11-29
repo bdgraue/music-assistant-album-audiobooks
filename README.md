@@ -144,10 +144,10 @@ this is how Music Assistant treats any item available from more than one source.
   the measured track lengths, so playback begins up to about two seconds before the chapter's
   first track, never after it; tests on 2.10.14 measured 0.6 to 1.5 s. Before that, chapter
   starts are sums of the whole-second track lengths the source reports. For a chapter that
-  starts after the first minute this adds at most the rounding of the previous track, because
-  the provider then maps the position onto its own track boundaries. Within the first minute
-  Music Assistant seeks in real audio time, so the shortfall of every track before the chapter
-  adds up: in a test with eight tracks of 4.9 s, choosing the eighth chapter started playback
+  starts at second 62 of the book or later this adds at most the rounding of the previous
+  track, because the provider then maps the position onto its own track boundaries. For an
+  earlier chapter Music Assistant seeks in real audio time, so the shortfall of every track
+  before the chapter adds up: in a test with eight tracks of 4.9 s, choosing the eighth chapter started playback
   at least 7.3 s and two tracks early.
 - **Pressing play on a player whose queue is still parked on the book** continues from the
   position the queue remembered and does not ask this provider; the resume overlap does not
@@ -163,14 +163,20 @@ this is how Music Assistant treats any item available from more than one source.
   loaded.
 - **An entry that can never be resolved**, such as an album the service removed, a track
   without an album, a track of a provider you deleted, or text that is not a URI, is skipped
-  with a warning in the log. It does not stop books that left the playlist from being removed.
+  with a warning in the log. The exception is a deleted provider with a second instance of the
+  same kind still configured (for example two accounts of one service): Music Assistant then
+  hands out the playlist entry as a track of that other instance, without a warning, and the
+  book continues on it. It does not stop books that left the playlist from being removed.
   A temporary error of a source, on the other hand, keeps all books for that sync. A configured
   playlist URI that no longer resolves counts as an empty playlist: the sync removes all books
   that came from it.
 - **A deleted source provider** is not waited for: the next sync drops its books from the
   instance. Adding the same account again gives it a new instance ID, so its albums become new
-  books; the saved progress of the old books stays in the state file but is not carried over. A
-  provider that is only disabled or fails to load counts as offline and holds back deletions.
+  books; the saved progress of the old books stays in the state file but is not carried over.
+  Music Assistant's own play history can still continue such a book where it matches the new
+  one to the old library entry by title and author; the resume overlap applies again once
+  the new book has been played. A provider that is only disabled or fails to load counts as
+  offline and holds back deletions.
 - **Search** only looks at this instance's own audiobooks. It never searches a streaming
   service's catalog.
 - **Texts are English only.** Music Assistant 2.10.14 translates only from its own compiled
