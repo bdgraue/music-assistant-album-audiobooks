@@ -560,7 +560,7 @@ async def test_timeline_uses_get_album_tracks_unified_rounding_and_can_seek_flag
         _with_order(_make_track("z3", "tidal--wife", "Teil 2", duration=5), 1, 3),
     ]
     sorted_zero = sort_album_tracks(zero_tracks)
-    assert compute_track_durations_ms(sorted_zero, {}) == [0, 10_000, 5_000]
+    assert compute_track_durations_ms(sorted_zero, {}, "tidal--wife") == [0, 10_000, 5_000]
     zero_timeline = build_timeline_from_tracks("tidal--wife", "alb-zero", album, zero_tracks, {})
     assert isinstance(zero_timeline, BookTimeline)
     assert zero_timeline.can_seek is False
@@ -818,6 +818,7 @@ async def test_fakes_config_streams_and_poisoned_albums_tracks() -> None:
     mass = FakeMass()
     provider = FakeUpstreamProvider(mass, "tidal--1", "tidal")
     mass.register_provider(provider)
+    provider.tracks["trk-1"] = _make_track("trk-1", "tidal--1", "Chapter 1")
     provider.pcm_streams["trk-1"] = [b"pcm-a", b"pcm-b"]
 
     mass.config.set("providers/tidal--1/setup_data/token", mass.config.encrypt_string("secret"))
@@ -828,6 +829,8 @@ async def test_fakes_config_streams_and_poisoned_albums_tracks() -> None:
     details = await provider.get_stream_details("trk-1")
     chunks = [chunk async for chunk in mass.streams.audio.get_media_stream(details, PCM_FORMAT)]
     assert chunks == [b"pcm-a", b"pcm-b"]
+    with pytest.raises(MediaNotFoundError, match="Media file not found: 4"):
+        await provider.get_stream_details("4")
 
     merged = await mass.music.albums.tracks("alb-1", "tidal--1")
     assert merged[0].provider == "foreign--account"
@@ -964,3 +967,45 @@ async def test_discover_preserves_canonical_priority_when_higher_priority_source
     assert res.albums == []
     assert res.deferred_reason is not None
     assert "filesystem_local--1" in res.deferred_reason
+
+
+async def test_timeline_takes_track_ids_of_the_exact_source_from_library_rows(
+    tmp_path: Path,
+) -> None:
+    """Library-shaped album tracks are addressed by their mapping on the source instance."""
+    mass = FakeMass()
+    fs1 = FakeUpstreamProvider(
+        mass, "filesystem_local--fs1", "filesystem_local", is_streaming_provider=False
+    )
+    mass.register_provider(fs1)
+    fs1.albums["Kling/Buch"] = _make_album("Kling/Buch", "filesystem_local--fs1", "Buch")
+    fs1.album_tracks["Kling/Buch"] = [
+        _with_order(_make_track("Kling/Buch/01.flac", "filesystem_local--fs1", "Eins"), 1, 1),
+        _with_order(_make_track("Kling/Buch/02.flac", "filesystem_local--fs1", "Zwei"), 1, 2),
+    ]
+    rows = fs1.import_album_to_library("Kling/Buch")
+    # A sibling instance on the same folder adds its own mapping to the shared library row.
+    rows[0].provider_mappings.add(
+        _mapping("Kling/Buch/01.flac", "filesystem_local", "filesystem_local--fs2")
+    )
+    state = StateStore(tmp_path / "state.json")
+    await state.load()
+    book_id = build_book_id("filesystem_local--fs1", "Kling/Buch")
+    await state.record_measured_duration(book_id, "Kling/Buch/01.flac", 10_400)
+
+    timeline = await load_book_timeline(mass.as_mass(), book_id, state)
+
+    assert [track.item_id for track in timeline.tracks] == ["1", "2"]
+    assert timeline.specs == [
+        TrackPlaybackSpec(track_id="Kling/Buch/01.flac", duration_ms=10_400, start_s=0),
+        TrackPlaybackSpec(track_id="Kling/Buch/02.flac", duration_ms=10_000, start_s=10),
+    ]
+
+    # A row without a mapping on the source instance has no id the source knows.
+    rows[1].provider_mappings = {
+        _mapping("Kling/Buch/02.flac", "filesystem_local", "filesystem_local--fs2")
+    }
+    with pytest.raises(MediaNotFoundError, match="filesystem_local--fs1"):
+        build_timeline_from_tracks(
+            "filesystem_local--fs1", "Kling/Buch", fs1.albums["Kling/Buch"], rows, {}
+        )

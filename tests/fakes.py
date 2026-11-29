@@ -236,6 +236,7 @@ class FakeUpstreamProvider:
     ) -> None:
         """Initialize a fake upstream music provider instance."""
         self.mass = mass.as_mass()
+        self._library_tracks = mass.music.tracks
         self._is_streaming = is_streaming_provider
         self.manifest = ProviderManifest(
             type=ProviderType.MUSIC,
@@ -263,6 +264,7 @@ class FakeUpstreamProvider:
         self.initialized = asyncio.Event()
         self.albums: dict[str, Album] = {}
         self.album_tracks: dict[str, list[Track]] = {}
+        self.library_album_tracks: dict[str, list[Track]] = {}
         self.tracks: dict[str, Track] = {}
         self.playlists: dict[str, Playlist] = {}
         self.playlist_tracks: dict[str, list[PlaylistPlayableItem]] = {}
@@ -323,11 +325,39 @@ class FakeUpstreamProvider:
         self.get_album_tracks_calls.append(prov_album_id)
         if not self.available:
             raise ProviderUnavailableError(f"Provider {self.instance_id} is unavailable")
+        if prov_album_id in self.library_album_tracks:
+            # filesystem_local._iter_album_tracks serves an album that is in the library from
+            # the library rows that carry a mapping on this instance.
+            return [
+                track
+                for track in self.library_album_tracks[prov_album_id]
+                if any(m.provider_instance == self.instance_id for m in track.provider_mappings)
+            ]
         if prov_album_id not in self.album_tracks:
             raise MediaNotFoundError(
                 f"Album tracks for {prov_album_id} not found on {self.instance_id}"
             )
         return list(self.album_tracks[prov_album_id])
+
+    def import_album_to_library(self, prov_album_id: str) -> list[Track]:
+        """
+        Add the album's tracks to the fake library like a library sync of this provider.
+
+        From then on ``get_album_tracks`` returns them as filesystem_local does for an album in
+        the library: ``provider="library"``, the library database id as ``item_id`` and this
+        provider's own track id only on the mapping of this instance.
+        """
+        rows: list[Track] = []
+        for track in self.album_tracks[prov_album_id]:
+            row = copy.deepcopy(track)
+            row.item_id = str(len(self._library_tracks.library_tracks) + 1)
+            row.provider = "library"
+            for mapping in row.provider_mappings:
+                mapping.in_library = True
+            self._library_tracks.library_tracks.append(row)
+            rows.append(row)
+        self.library_album_tracks[prov_album_id] = rows
+        return rows
 
     async def get_track(self, prov_track_id: str) -> Track:
         """Return track metadata for ``prov_track_id``."""
@@ -364,14 +394,17 @@ class FakeUpstreamProvider:
             raise ProviderUnavailableError(f"Provider {self.instance_id} is unavailable")
         if item_id in self.stream_details:
             return self.stream_details[item_id]
-        track = self.tracks.get(item_id)
+        if item_id not in self.tracks:
+            # filesystem_local.get_stream_details raises this for an id it has no file for,
+            # such as a library database id.
+            raise MediaNotFoundError(f"Media file not found: {item_id}")
         return StreamDetails(
             provider=self.instance_id,
             item_id=item_id,
             audio_format=AudioFormat(content_type=ContentType.FLAC),
             media_type=media_type,
             stream_type=StreamType.CUSTOM,
-            duration=track.duration if track is not None else None,
+            duration=self.tracks[item_id].duration,
         )
 
 

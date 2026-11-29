@@ -913,3 +913,32 @@ async def test_source_loaded_during_deferred_sync_triggers_retry(
     await mass.settle()
     assert deferred.run_state.incomplete_media_types == {MediaType.AUDIOBOOK}
     _only_timer(world)
+
+
+async def test_library_imported_local_album_streams_from_its_own_track_ids(
+    tmp_path: Path,
+) -> None:
+    """An album served as library rows plays and measures with the source's own track ids."""
+    world = _world(tmp_path)
+    local = FakeUpstreamProvider(
+        world.mass, "filesystem_local--fs1", "filesystem_local", is_streaming_provider=False
+    )
+    world.mass.register_provider(local)
+    _add_playlist(world, "1", "Hörbücher", "pl-1")
+    book_id = _add_album(world, "Kling/Buch", "Smoke Hörbuch Eins", [2, 3], source=local)
+    rows = local.import_album_to_library("Kling/Buch")
+    assert [(row.provider, row.item_id) for row in rows] == [("library", "1"), ("library", "2")]
+    local.pcm_streams["Kling/Buch-t1"] = [_pcm(2_400)]
+    local.pcm_streams["Kling/Buch-t2"] = [_pcm(3_100)]
+    provider = await _create_provider(world)
+
+    await world.mass.music.run_sync(provider, add_to_library=False)
+    received = await _stream(provider, book_id, 0, chunks=None)
+
+    assert b"".join(received) == _pcm(2_400) + _pcm(3_100)
+    calls = world.mass.streams.audio.get_media_stream_calls
+    assert [call[0].item_id for call in calls] == ["Kling/Buch-t1", "Kling/Buch-t2"]
+    assert _state_file(world, provider)["books"][book_id]["measured_durations_ms"] == {
+        "Kling/Buch-t1": 2_400,
+        "Kling/Buch-t2": 3_100,
+    }

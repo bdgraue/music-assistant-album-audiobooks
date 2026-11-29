@@ -290,19 +290,47 @@ def sort_album_tracks(tracks: Sequence[Track]) -> list[Track]:
     return sorted(tracks, key=lambda track: (track.disc_number or 0, track.track_number or 0))
 
 
+def source_track_id(track: Track, source_instance: str) -> str:
+    """
+    Return the id of ``track`` on the exact ``source_instance``.
+
+    :param track: Album track as returned by the source's ``get_album_tracks``.
+    :param source_instance: Exact upstream music provider instance ID.
+    :raises MediaNotFoundError: If ``track`` has no single id on ``source_instance``.
+    """
+    if track.provider == source_instance:
+        return track.item_id
+    # filesystem_local serves an album that is in the library as library rows: provider
+    # "library" and the library database id, which the source itself cannot stream.
+    item_ids = {
+        mapping.item_id
+        for mapping in track.provider_mappings
+        if mapping.provider_instance == source_instance
+    }
+    if len(item_ids) != 1:
+        raise MediaNotFoundError(
+            f"Track {track.uri!r} has {len(item_ids)} ids on source provider "
+            f"{source_instance!r}, expected exactly one"
+        )
+    return item_ids.pop()
+
+
 def compute_track_durations_ms(
     tracks: Sequence[Track],
     measured_durations_ms: Mapping[str, int],
+    source_instance: str,
 ) -> list[int]:
     """
     Compute per-track durations in milliseconds, preferring measured PCM durations.
 
     :param tracks: Ordered sequence of album tracks.
-    :param measured_durations_ms: Previously measured track durations keyed by track ``item_id``.
+    :param measured_durations_ms: Previously measured track durations keyed by the track id
+        on ``source_instance``.
+    :param source_instance: Exact upstream music provider instance ID.
     """
     durations: list[int] = []
     for track in tracks:
-        measured = measured_durations_ms.get(track.item_id)
+        measured = measured_durations_ms.get(source_track_id(track, source_instance))
         if measured is not None and measured > 0:
             durations.append(measured)
         else:
@@ -342,10 +370,12 @@ def build_timeline_from_tracks(
     :param source_album_id: Provider-native album ID on ``source_instance``.
     :param album: Resolved source album metadata.
     :param tracks: Raw tracks belonging to the album.
-    :param measured_durations_ms: Measured track durations in milliseconds keyed by ``item_id``.
+    :param measured_durations_ms: Measured track durations in milliseconds keyed by the track
+        id on ``source_instance``.
+    :raises MediaNotFoundError: If a track has no single id on ``source_instance``.
     """
     sorted_tracks = sort_album_tracks(tracks)
-    durations_ms = compute_track_durations_ms(sorted_tracks, measured_durations_ms)
+    durations_ms = compute_track_durations_ms(sorted_tracks, measured_durations_ms, source_instance)
 
     cumulative_ms = 0
     specs: list[TrackPlaybackSpec] = []
@@ -359,7 +389,7 @@ def build_timeline_from_tracks(
         end_s = round(cumulative_ms / 1000)
         specs.append(
             TrackPlaybackSpec(
-                track_id=track.item_id,
+                track_id=source_track_id(track, source_instance),
                 duration_ms=duration_ms,
                 start_s=start_s,
             )
