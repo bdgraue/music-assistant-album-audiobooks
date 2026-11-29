@@ -237,6 +237,7 @@ dev = [
     { name = "aiosendspin", extra = ["server"] },
     { name = "av" },
     { name = "codespell" },
+    { name = "hass-client" },
     { name = "music-assistant" },
     { name = "mypy" },
     { name = "pre-commit" },
@@ -257,6 +258,7 @@ dev = [
     { name = "aiosendspin", extras = ["server"], specifier = "==11.0.0" },
     { name = "av", specifier = "==16.1.0" },
     { name = "codespell", specifier = "==2.4.3" },
+    { name = "hass-client", specifier = "==1.3.1" },
     { name = "music-assistant", git = "https://github.com/music-assistant/server?rev=2.10.14" },
     { name = "mypy", specifier = "==2.3.0" },
     { name = "pre-commit", specifier = "==4.6.2" },
@@ -948,6 +950,18 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/01/ee/02a2c011bdab74c6fb3c75474d40b3052059d95df7e73351460c8588d963/h11-0.16.0.tar.gz", hash = "sha256:4e35b956cf45792e4caa5885e69fba00bdbc6ffafbfa020300e549b208ee5ff1", size = 101250, upload-time = "2025-04-24T03:35:25.427Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/04/4b/29cac41a4d98d144bf5f6d33995617b185d14b22401f75ca86f384e87ff1/h11-0.16.0-py3-none-any.whl", hash = "sha256:63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86", size = 37515, upload-time = "2025-04-24T03:35:24.344Z" },
+]
+
+[[package]]
+name = "hass-client"
+version = "1.3.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "aiohttp" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/ac/61/737508cd83f27c310e1ad7625a05cc84eec1608731b0fab177328c7e2af9/hass_client-1.3.1.tar.gz", hash = "sha256:a6caec8a09fbc0167a965afb7b769e3b9c0df7de9a9983ab0f4e3563ec778de2", size = 22027, upload-time = "2026-08-24T09:50:05.529Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/2e/f4/1765def85f4bf96f1fcf477116d974623861c684fe3eb1d1ecc0b98fe1f7/hass_client-1.3.1-py3-none-any.whl", hash = "sha256:81a5bda47b32d699423c7ac94bf1da774711c4808390d7e083585e8aa68858d0", size = 16992, upload-time = "2026-08-24T09:50:04.67Z" },
 ]
 
 [[package]]

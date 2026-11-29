@@ -11,6 +11,7 @@ dev = [
   "music-assistant @ git+https://github.com/music-assistant/server@2.10.14",
   {include-group = "sendspin"},
   "codespell==2.4.3",
+  "hass-client==1.3.1",
   "mypy==2.3.0",
   "pre-commit==4.6.2",
   "pytest==9.1.1",
