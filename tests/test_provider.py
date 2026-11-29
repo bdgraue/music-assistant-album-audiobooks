@@ -942,3 +942,64 @@ async def test_library_imported_local_album_streams_from_its_own_track_ids(
         "Kling/Buch-t1": 2_400,
         "Kling/Buch-t2": 3_100,
     }
+
+
+async def test_changed_source_bindings_start_one_sync_when_the_reload_takes_effect(
+    tmp_path: Path,
+) -> None:
+    """A reconfigure reloads with new bindings and gets one sync; a plain restart gets none."""
+    world = _world(tmp_path)
+    mass = world.mass
+    _add_playlist(world, "1", "Hörbücher", "pl-1")
+    book_id = _add_album(world, "alb", "Die Känguru-Chroniken", [60])
+    second = _add_album(world, "zwei", "Qualityland", [60], playlist_builtin_id=None)
+
+    def stored(provider: AlbumAudiobooksProvider) -> object:
+        return _state_file(world, provider)["source_bindings_signature"]
+
+    # MA runs the initial sync of a new instance itself.
+    provider = await _create_provider(world)
+    first_signature = stored(provider)
+    assert isinstance(first_signature, str)
+    assert mass.timers == {}
+    await mass.music.run_sync(provider)
+    # Progress makes Tidal a source the instance waits for after a restart.
+    await _played(provider, book_id, 30, _played_item(book_id, provider.instance_id))
+
+    await _unload(world, provider)
+    provider = await _create_provider(world)
+    assert mass.timers == {}
+
+    # After a reconfigure MA plans the next sync 12 h after the last one.
+    await _unload(world, provider)
+    provider = await _create_provider(world, album_uris=f"{TIDAL}://album/zwei")
+    assert stored(provider) == first_signature
+    await mass.fire_timer(_only_timer(world))
+    assert mass.music.start_sync_calls == [([MediaType.AUDIOBOOK], [provider.instance_id])]
+    synced = await mass.music.run_sync(provider)
+    await mass.settle()
+    assert second in {item.item_id for item in synced.items}
+    second_signature = stored(provider)
+    assert second_signature not in (None, first_signature)
+    assert len(mass.music.start_sync_calls) == 1
+    assert mass.timers == {}
+
+    await _unload(world, provider)
+    provider = await _create_provider(world, album_uris=f"{TIDAL}://album/zwei")
+    assert mass.timers == {}
+
+    # With the source still loading, the retry that waits for it runs the sync.
+    await _unload(world, provider)
+    world.tidal.available = False
+    provider = await _create_provider(world, playlist_name="Hörspiele")
+    assert mass.timers == {}
+    world.tidal.available = True
+    await _providers_updated(world)
+    await mass.fire_timer(_only_timer(world))
+    assert len(mass.music.start_sync_calls) == 2
+    assert stored(provider) == second_signature
+    await mass.music.run_sync(provider)
+    await mass.settle()
+    assert stored(provider) not in (None, first_signature, second_signature)
+    assert len(mass.music.start_sync_calls) == 2
+    await _unload(world, provider)

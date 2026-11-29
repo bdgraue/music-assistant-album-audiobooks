@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 import math
 from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import aclosing
@@ -279,6 +281,8 @@ class AlbumAudiobooksProvider(MusicProvider):
         self._awaited_sync_task_ids: frozenset[str] = frozenset()
         self._retry_armed = False
         self._retry_baseline: frozenset[str] = frozenset()
+        # Set while the current source bindings differ from those of the last started sync.
+        self._unsynced_bindings_signature: str | None = None
         self._unsubscribers: list[Callable[[], None]] = []
         self._resync_task_id = f"{DOMAIN}_resync_{self.instance_id}"
 
@@ -324,9 +328,12 @@ class AlbumAudiobooksProvider(MusicProvider):
             self.mass.subscribe(self._on_providers_updated, EventType.PROVIDERS_UPDATED),
             self.mass.subscribe(self._on_tasks_updated, EventType.TASKS_UPDATED),
         ]
+        await self._check_source_bindings()
         if not self._expected_sources_ready():
             self.logger.info("Source providers are not ready yet; waiting for them to load")
             self._arm_retry(self._available_music_instances())
+        elif self._unsynced_bindings_signature is not None:
+            self._schedule_resync()
 
     @override
     async def unload(self, is_removed: bool = False) -> None:
@@ -343,6 +350,9 @@ class AlbumAudiobooksProvider(MusicProvider):
         """Yield the bound books; an unready source keeps the catalog and holds back deletions."""
         force_refresh = self._force_refresh_playlist
         self._force_refresh_playlist = False
+        if (signature := self._unsynced_bindings_signature) is not None:
+            await self._state.record_source_bindings_signature(signature)
+            self._unsynced_bindings_signature = None
         # Taken before discovery: a source that loads while this run works must still count
         # as gained for the retry, although its PROVIDERS_UPDATED arrives before it is armed.
         available_at_start = self._available_music_instances()
@@ -525,6 +535,26 @@ class AlbumAudiobooksProvider(MusicProvider):
         if not isinstance(value, str):
             raise TypeError(f"Setup value {key} must be a string, got {value!r}")
         return value.strip()
+
+    def _source_bindings_signature(self) -> str:
+        bindings = [
+            self._source_binding(key)
+            for key in (CONF_PLAYLIST_NAME, CONF_ALBUM_URIS, CONF_SOURCE_PROVIDER)
+        ]
+        return hashlib.sha256(json.dumps(bindings).encode("utf-8")).hexdigest()
+
+    async def _check_source_bindings(self) -> None:
+        """Remember source bindings that changed since the last started sync."""
+        # After a reconfigure MA reloads the provider and plans the next sync 12 h after the
+        # last one (controllers/tasks/helpers.py get_task_schedule_delay), so a changed binding
+        # would otherwise wait that long.
+        signature = self._source_bindings_signature()
+        stored = self._state.get_source_bindings_signature()
+        if stored is None:
+            # Nothing to compare against; a new instance gets MA's initial sync anyway.
+            await self._state.record_source_bindings_signature(signature)
+        elif stored != signature:
+            self._unsynced_bindings_signature = signature
 
     def _read_rewind_config(self) -> RewindConfig:
         """Return the current rewind options, clamping stored seconds to their ranges."""

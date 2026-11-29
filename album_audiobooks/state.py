@@ -171,8 +171,8 @@ def _book_to_dict(book: BookState) -> dict[str, object]:
     }
 
 
-def _parse_state_payload(raw_text: str) -> dict[str, BookState]:
-    """Parse and validate a full state JSON document."""
+def _parse_state_payload(raw_text: str) -> tuple[dict[str, BookState], str | None]:
+    """Parse and validate a full state JSON document into its books and bindings signature."""
     data = json.loads(raw_text)
     if not isinstance(data, dict):
         raise TypeError("State root must be a JSON object")
@@ -183,17 +183,23 @@ def _parse_state_payload(raw_text: str) -> dict[str, BookState]:
     if not isinstance(raw_books, dict):
         raise TypeError("State 'books' field must be a JSON object")
 
-    return {
+    books = {
         _require_non_empty_str(book_id, "book_id"): _book_from_dict(raw_book)
         for book_id, raw_book in raw_books.items()
     }
+    # Optional within schema version 1: files written before it existed lack the field.
+    signature = _require_optional_non_empty_str(
+        data.get("source_bindings_signature"), "source_bindings_signature"
+    )
+    return (books, signature)
 
 
-def _serialize_state_payload(books: dict[str, BookState]) -> str:
+def _serialize_state_payload(books: dict[str, BookState], signature: str | None) -> str:
     """Serialize the versioned state document to formatted JSON."""
     payload = {
         "schema_version": SCHEMA_VERSION,
         "books": {book_id: _book_to_dict(book) for book_id, book in books.items()},
+        "source_bindings_signature": signature,
     }
     return json.dumps(payload, indent=2, sort_keys=True) + "\n"
 
@@ -239,6 +245,8 @@ class StateStore:
         self._path = path
         self._books: dict[str, BookState] = {}
         self._persisted_books: dict[str, BookState] = {}
+        self._signature: str | None = None
+        self._persisted_signature: str | None = None
         self._lock = asyncio.Lock()
         self._inflight_write: asyncio.Task[None] | None = None
 
@@ -252,10 +260,12 @@ class StateStore:
             await self._drain_inflight_write_unlocked()
             try:
                 raw_text = await asyncio.to_thread(self._path.read_text, "utf-8")
-                self._books = _parse_state_payload(raw_text)
+                self._books, self._signature = _parse_state_payload(raw_text)
             except FileNotFoundError:
                 self._books = {}
                 self._persisted_books = {}
+                self._signature = None
+                self._persisted_signature = None
                 return
             except ValueError, TypeError:
                 backup_name = f"{self._path.name}.corrupt-{int(time.time())}-{uuid4().hex[:6]}"
@@ -267,8 +277,10 @@ class StateStore:
                 )
                 await asyncio.to_thread(self._path.rename, backup_path)
                 self._books = {}
+                self._signature = None
 
             self._persisted_books = _clone_books(self._books)
+            self._persisted_signature = self._signature
 
     def get_book(self, book_id: str) -> BookState | None:
         """
@@ -299,6 +311,10 @@ class StateStore:
             for book in self._books.values()
             if book.source_instance is not None
         }
+
+    def get_source_bindings_signature(self) -> str | None:
+        """Return the signature of the source bindings of the last started sync, if recorded."""
+        return self._signature
 
     def get_confirmed_library_signature(self, book_id: str) -> str | None:
         """
@@ -475,6 +491,24 @@ class StateStore:
 
         await self._mutate_and_persist(valid_book_id, _mutate)
 
+    async def record_source_bindings_signature(self, signature: str) -> None:
+        """
+        Persist the signature of the source bindings a library sync was started for.
+
+        :param signature: Deterministic digest of the instance's source bindings.
+        :raises ValueError: If ``signature`` is empty.
+        """
+        valid_signature = _require_non_empty_str(signature, "signature")
+        async with self._lock:
+            await self._drain_inflight_write_unlocked()
+            if self._signature == valid_signature:
+                return
+            await asyncio.to_thread(self._path.parent.mkdir, parents=True, exist_ok=True)
+            snapshot_books = _clone_books(self._books)
+            payload = _serialize_state_payload(snapshot_books, valid_signature)
+            self._signature = valid_signature
+            await self._write_unlocked(snapshot_books, valid_signature, payload)
+
     async def _mutate_and_persist(
         self,
         book_id: str,
@@ -495,9 +529,10 @@ class StateStore:
             await asyncio.to_thread(self._path.parent.mkdir, parents=True, exist_ok=True)
             snapshot_books = _clone_books(self._books)
             snapshot_books[book_id] = candidate
-            payload = _serialize_state_payload(snapshot_books)
+            snapshot_signature = self._signature
+            payload = _serialize_state_payload(snapshot_books, snapshot_signature)
             self._books[book_id] = _clone_book(candidate)
-            await self._write_unlocked(snapshot_books, payload)
+            await self._write_unlocked(snapshot_books, snapshot_signature, payload)
 
     async def _drain_inflight_write_unlocked(self) -> None:
         """Await any backgrounded shielded write from a previously cancelled caller."""
@@ -508,17 +543,22 @@ class StateStore:
             except OSError:
                 if not inflight.done():
                     raise
-                self._books = _clone_books(self._persisted_books)
+                self._rollback_to_persisted()
             finally:
                 if inflight.done() and self._inflight_write is inflight:
                     self._inflight_write = None
 
+    def _rollback_to_persisted(self) -> None:
+        self._books = _clone_books(self._persisted_books)
+        self._signature = self._persisted_signature
+
     async def _write_unlocked(
         self,
         snapshot_books: dict[str, BookState],
+        snapshot_signature: str | None,
         payload: str,
     ) -> None:
-        """Persist ``snapshot_books`` via a single-flight shielded thread write."""
+        """Persist the snapshot via a single-flight shielded thread write."""
         caller_awaiting = True
         write_task = asyncio.create_task(asyncio.to_thread(_atomic_write_sync, self._path, payload))
 
@@ -526,13 +566,14 @@ class StateStore:
             if self._inflight_write is task:
                 self._inflight_write = None
             if task.cancelled():
-                self._books = _clone_books(self._persisted_books)
+                self._rollback_to_persisted()
                 return
             exc = task.exception()
             if exc is None:
                 self._persisted_books = snapshot_books
+                self._persisted_signature = snapshot_signature
                 return
-            self._books = _clone_books(self._persisted_books)
+            self._rollback_to_persisted()
             if not caller_awaiting:
                 LOGGER.error(
                     "Background state write to %s failed after caller cancellation: %s",

@@ -221,6 +221,10 @@ async def test_confirmed_library_signature_roundtrip(tmp_path: Path) -> None:
                 },
             }
         ),
+        json.dumps(
+            {"schema_version": SCHEMA_VERSION, "books": {}, "source_bindings_signature": ""}
+        ),
+        json.dumps({"schema_version": SCHEMA_VERSION, "books": {}, "source_bindings_signature": 5}),
     ],
 )
 async def test_corrupt_nested_schema_naive_timestamp_and_collision_free_backup(
@@ -249,6 +253,57 @@ async def test_corrupt_nested_schema_naive_timestamp_and_collision_free_backup(
     assert len(backups) == 2
     assert backups[0] != backups[1]
     assert any(rec.levelno >= logging.ERROR for rec in caplog.records)
+
+
+async def test_source_bindings_signature_roundtrip_and_file_without_it(tmp_path: Path) -> None:
+    """A state file written before the bindings signature existed loads; the signature persists."""
+    path = tmp_path / "inst.json"
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": SCHEMA_VERSION,
+                "books": {"t~1": {"true_position_ms": None, "source_instance": "tidal--a"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    store = StateStore(path)
+    await store.load()
+    assert store.get_source_bindings_signature() is None
+    assert store.known_source_instances() == {"tidal--a"}
+
+    await store.record_source_bindings_signature("bindings-1")
+    await store.record_measured_duration("t~1", "trk1", 1_000)
+    assert store.get_source_bindings_signature() == "bindings-1"
+
+    reloaded = StateStore(path)
+    await reloaded.load()
+    assert reloaded.get_source_bindings_signature() == "bindings-1"
+    assert reloaded.get_measured_durations("t~1") == {"trk1": 1_000}
+    assert reloaded.known_source_instances() == {"tidal--a"}
+
+    with pytest.raises(ValueError, match="signature"):
+        await reloaded.record_source_bindings_signature("")
+    assert reloaded.get_source_bindings_signature() == "bindings-1"
+
+
+async def test_failed_source_bindings_write_rolls_back(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A bindings signature that did not reach the disk is not reported as stored."""
+    path = tmp_path / "inst.json"
+    store = StateStore(path)
+    await store.load()
+    await store.record_source_bindings_signature("bindings-1")
+
+    def failing_replace(_self: Path, _target: Path) -> Path:
+        raise PermissionError("disk read-only")
+
+    monkeypatch.setattr(Path, "replace", failing_replace)
+    with pytest.raises(PermissionError, match="disk read-only"):
+        await store.record_source_bindings_signature("bindings-2")
+    assert store.get_source_bindings_signature() == "bindings-1"
 
 
 async def test_non_missing_os_error_propagates(tmp_path: Path) -> None:
