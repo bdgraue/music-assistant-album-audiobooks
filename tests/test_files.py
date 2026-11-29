@@ -1,8 +1,10 @@
 """Checks of the provider's files that need no server; the catalog refuses a release that fails them."""
 
+import ast
 import importlib
 import json
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -118,6 +120,18 @@ def test_every_config_key_has_strings() -> None:
             assert errors[error_key].strip()
 
 
+def test_english_texts_live_only_in_strings_json() -> None:
+    """No Python string literal of the provider repeats a text of strings.json."""
+    texts = _values(_read_json(PROVIDER / "strings.json"))
+    for path in PROVIDER.glob("*.py"):
+        literals = {
+            node.value
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        }
+        assert not literals & texts, f"{path.name} repeats {literals & texts}"
+
+
 def test_readme_keeps_latest_unpinned() -> None:
     """README keeps Docker instructions on :latest without pinning a fixed 2.10.14 image tag."""
     readme = REPOSITORY / "README.md"
@@ -130,32 +144,51 @@ def test_readme_keeps_latest_unpinned() -> None:
 
 def test_modules_import_as_server_provider_package(tmp_path: Path) -> None:
     """Every module imports when the server loads the folder as music_assistant.providers.<domain>."""
+    result = _import_as_server_package(PROVIDER, tmp_path)
+    assert result.returncode == 0, result.stderr
+
+
+def test_import_fails_on_a_text_missing_in_strings_json(tmp_path: Path) -> None:
+    """A config entry text missing in strings.json fails the import, not the served form."""
+    folder = tmp_path / DOMAIN
+    shutil.copytree(PROVIDER, folder, ignore=shutil.ignore_patterns("__pycache__"))
+    strings = _read_json(folder / "strings.json")
+    del strings["config_entries"]["rewind_mode"]["options"]["adaptive"]
+    (folder / "strings.json").write_text(json.dumps(strings), encoding="utf-8")
+
+    result = _import_as_server_package(folder, tmp_path)
+    assert result.returncode != 0
+    assert "KeyError" in result.stderr
+    assert "config_entries.rewind_mode.options.adaptive" in result.stderr
+
+
+def _import_as_server_package(provider: Path, cwd: Path) -> subprocess.CompletedProcess[str]:
+    """Import every module of ``provider`` in an isolated interpreter the way the server does."""
     # The server imports f".{domain}" from music_assistant.providers, so an absolute import of the
     # repository package name only works in this checkout. An isolated interpreter started outside
     # the repository has no such package on sys.path, which is the situation inside the container.
     script = (
         "import importlib, importlib.util, sys\n"
         f"name = 'music_assistant.providers.{DOMAIN}'\n"
-        f"folder = {str(PROVIDER)!r}\n"
+        f"folder = {str(provider)!r}\n"
         "spec = importlib.util.spec_from_file_location(\n"
         "    name, folder + '/__init__.py', submodule_search_locations=[folder]\n"
         ")\n"
         "module = importlib.util.module_from_spec(spec)\n"
         "sys.modules[name] = module\n"
         "spec.loader.exec_module(module)\n"
-        f"for sub in {sorted(p.stem for p in PROVIDER.glob('*.py') if p.stem != '__init__')!r}:\n"
+        f"for sub in {sorted(p.stem for p in provider.glob('*.py') if p.stem != '__init__')!r}:\n"
         "    importlib.import_module(f'{name}.{sub}')\n"
         "assert callable(module.setup)\n"
         "assert module.SUPPORTED_FEATURES\n"
     )
-    result = subprocess.run(  # noqa: S603 - fixed interpreter and script built above
+    return subprocess.run(  # noqa: S603 - fixed interpreter and script built above
         [sys.executable, "-I", "-c", script],
-        cwd=tmp_path,
+        cwd=cwd,
         capture_output=True,
         text=True,
         check=False,
     )
-    assert result.returncode == 0, result.stderr
 
 
 def test_icon_only_draws() -> None:
@@ -184,6 +217,13 @@ def _manifest() -> dict[str, Any]:
     manifest = _read_json(PROVIDER / "manifest.json")
     assert isinstance(manifest, dict)
     return manifest
+
+
+def _values(texts: Any) -> set[str]:
+    """Return the texts of nested texts."""
+    if not isinstance(texts, dict):
+        return {texts}
+    return {text for value in texts.values() for text in _values(value)}
 
 
 def _keys(texts: Any, prefix: str = "") -> set[str]:

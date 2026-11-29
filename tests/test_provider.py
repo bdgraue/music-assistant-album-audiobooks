@@ -6,7 +6,7 @@ import asyncio
 import copy
 import json
 from collections.abc import AsyncGenerator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -60,7 +60,7 @@ from album_audiobooks.constants import (
 )
 from music_assistant.constants import CONF_LOG_LEVEL, DEFAULT_PROVIDER_CONFIG_ENTRIES
 from tests import REPOSITORY
-from tests.fakes import FakeMass, FakeUpstreamProvider
+from tests.fakes import FakeMass, FakeUpstreamProvider, api_serialization
 
 if TYPE_CHECKING:
     from music_assistant_models.streamdetails import StreamDetails
@@ -317,8 +317,33 @@ async def test_setup_passes_supported_features_non_streaming_and_config_split(
     assert entries[CONF_SNAP_TO_CHAPTER_START].depends_on_value_not == REWIND_MODE_OFF
     assert entries[CONF_CHAPTER_SNAP_WINDOW_SECONDS].range == (0, 30)
     assert entries[CONF_CHAPTER_SNAP_WINDOW_SECONDS].depends_on == CONF_SNAP_TO_CHAPTER_START
-    # English labels live only in strings.json; the server resolves them by entry key.
-    assert all(entry.label is None for entry in entries.values())
+
+
+@pytest.mark.parametrize("locale", ["en", "de"])
+async def test_options_show_the_strings_json_texts_on_2_10_14(tmp_path: Path, locale: str) -> None:
+    """The served options carry the English texts although 2.10.14 never loads strings.json."""
+    strings = json.loads((REPOSITORY / DOMAIN / "strings.json").read_text(encoding="utf-8"))
+    provider = await _create_provider(_world(tmp_path))
+
+    log_level = next(e for e in DEFAULT_PROVIDER_CONFIG_ENTRIES if e.key == CONF_LOG_LEVEL)
+    async with api_serialization(locale):
+        # config/providers.py _wrap_provider_config_entries stamps the owner before serving.
+        served = {
+            entry.key: replace(entry, translation_owner=f"provider.{DOMAIN}").to_dict()
+            for entry in await provider.get_config_entries()
+        }
+        served_log_level = replace(log_level, translation_owner=f"provider.{DOMAIN}").to_dict()
+    # The server's own entries are localized; ours keep the in-code English text.
+    assert served_log_level["label"] == {"en": "Log level", "de": "Log-Level"}[locale]
+    for key, entry in served.items():
+        texts = strings["config_entries"][key]
+        assert (entry["label"], entry["description"]) == (texts["label"], texts["description"])
+    assert [
+        (option["value"], option["title"]) for option in served[CONF_REWIND_MODE]["options"]
+    ] == [
+        (mode, strings["config_entries"][CONF_REWIND_MODE]["options"][mode])
+        for mode in REWIND_MODES
+    ]
 
 
 async def test_update_config_runtime_keys_does_not_reload_setup_changes_do(

@@ -9,6 +9,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Sequ
 from contextlib import aclosing, asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import patch
 
@@ -35,16 +36,21 @@ from music_assistant_models.media_items import (
 )
 from music_assistant_models.provider import ProviderManifest
 from music_assistant_models.streamdetails import StreamDetails
+from music_assistant_models.translations import TRANSLATION_RESOLVER
 
 from music_assistant.constants import (
+    CONF_CORE,
     CONF_ENTRY_LIBRARY_SYNC_AUDIOBOOKS,
     CONF_PROVIDERS,
     DEFAULT_PROVIDER_CONFIG_ENTRIES,
     PlaylistPlayableItem,
 )
+from music_assistant.controllers.translations import TranslationController
 from music_assistant.models.music_provider import SYNC_RUN_STATE, MusicProvider, SyncRunState
 
 if TYPE_CHECKING:
+    from music_assistant_models.config_entries import CoreConfig
+
     from music_assistant.mass import MusicAssistant
     from music_assistant.models.provider import Provider
 
@@ -154,6 +160,18 @@ class FakeConfigController:
         if not encrypted_str:
             return encrypted_str
         return encrypted_str.removeprefix(_ENC_PREFIX)
+
+    def get_raw_core_config_value(
+        self, core_module: str, key: str, default: ConfigValueType = None
+    ) -> ConfigValueType:
+        """Return raw core config value matching ``CoreConfigMixin``."""
+        return cast(
+            "ConfigValueType",
+            self.get(
+                f"{CONF_CORE}/{core_module}/values/{key}",
+                self.get(f"{CONF_CORE}/{core_module}/{key}", default),
+            ),
+        )
 
     def get_raw_provider_config_value(
         self,
@@ -1198,3 +1216,22 @@ class FakeMass:
             await asyncio.sleep(0)
             if pending := [task for task in self._tasks if not task.done()]:
                 await asyncio.gather(*pending)
+
+
+@asynccontextmanager
+async def api_serialization(locale: str) -> AsyncGenerator[None]:
+    """
+    Serialize like an API message to a client with ``locale`` (webserver/websocket_client.py).
+
+    Binds the real ``TranslationController`` of the installed server, which loads only the
+    server's compiled ``translations/*.json``, as the resolver the models localize with.
+    """
+    translations = TranslationController(FakeMass().as_mass())
+    # setup() only stores the config before it loads the translation files.
+    await translations.setup(cast("CoreConfig", None))
+    await translations.ensure_locale_loaded(locale)
+    token = TRANSLATION_RESOLVER.set(partial(translations.get_translation, locale=locale))
+    try:
+        yield
+    finally:
+        TRANSLATION_RESOLVER.reset(token)

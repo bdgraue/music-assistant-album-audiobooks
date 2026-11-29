@@ -82,6 +82,7 @@ from .constants import (
 from .rewind import compute_resume_position
 from .state import StateStore
 from .streaming import build_stream_details, stream_audiobook_audio
+from .texts import with_texts
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ProviderConfig
@@ -151,7 +152,7 @@ def _seconds_entry(
 
 
 def _runtime_config_entries() -> tuple[ConfigEntry, ...]:
-    """Return the options entries; their labels come from strings.json by entry key."""
+    """Return the options entries without their texts."""
     return (
         ConfigEntry(
             key=CONF_REWIND_MODE,
@@ -200,6 +201,13 @@ def _runtime_config_entries() -> tuple[ConfigEntry, ...]:
             advanced=True,
         ),
     )
+
+
+# Built at import so a text missing in strings.json fails the import. MA copies served entries
+# before it stamps or fills them (config/helpers.py _with_translation_owner, Config.parse).
+RUNTIME_CONFIG_ENTRIES: Final[tuple[ConfigEntry, ...]] = tuple(
+    with_texts(entry) for entry in _runtime_config_entries()
+)
 
 
 def _whole_seconds(seek_position: object) -> int:
@@ -301,7 +309,7 @@ class AlbumAudiobooksProvider(MusicProvider):
     @override
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return the runtime rewind options; source bindings belong to the setup flow."""
-        return _runtime_config_entries()
+        return RUNTIME_CONFIG_ENTRIES
 
     @override
     async def update_config(self, config: ProviderConfig, changed_keys: set[str]) -> None:

@@ -19,31 +19,35 @@ from .constants import (
     DEFAULT_PLAYLIST_NAME,
     DEFAULT_SOURCE_PROVIDER,
 )
+from .texts import with_texts
 
 if TYPE_CHECKING:
     from music_assistant.models.setup_flow import SetupSession
 
 # Every field is optional: an empty playlist name means "no playlist source", so clearing
 # a field must remain submittable.
-SETUP_ENTRIES: tuple[ConfigEntry, ...] = (
-    ConfigEntry(
-        key=CONF_PLAYLIST_NAME,
-        type=ConfigEntryType.STRING,
-        required=False,
-        default_value=DEFAULT_PLAYLIST_NAME,
-    ),
-    ConfigEntry(
-        key=CONF_ALBUM_URIS,
-        type=ConfigEntryType.STRING,
-        required=False,
-        default_value=DEFAULT_ALBUM_URIS,
-    ),
-    ConfigEntry(
-        key=CONF_SOURCE_PROVIDER,
-        type=ConfigEntryType.STRING,
-        required=False,
-        default_value=DEFAULT_SOURCE_PROVIDER,
-    ),
+SETUP_ENTRIES: tuple[ConfigEntry, ...] = tuple(
+    with_texts(entry)
+    for entry in (
+        ConfigEntry(
+            key=CONF_PLAYLIST_NAME,
+            type=ConfigEntryType.STRING,
+            required=False,
+            default_value=DEFAULT_PLAYLIST_NAME,
+        ),
+        ConfigEntry(
+            key=CONF_ALBUM_URIS,
+            type=ConfigEntryType.STRING,
+            required=False,
+            default_value=DEFAULT_ALBUM_URIS,
+        ),
+        ConfigEntry(
+            key=CONF_SOURCE_PROVIDER,
+            type=ConfigEntryType.STRING,
+            required=False,
+            default_value=DEFAULT_SOURCE_PROVIDER,
+        ),
+    )
 )
 
 

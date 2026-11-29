@@ -140,6 +140,11 @@ this is how Music Assistant treats any item available from more than one source.
   other hand, keeps all books for that sync.
 - **Search** only looks at this instance's own audiobooks. It never searches a streaming
   service's catalog.
+- **Texts are English only.** Music Assistant 2.10.14 translates only from its own compiled
+  translation files and never reads the `strings.json` or `translations/` of a mounted provider.
+  The setup and options forms show the English labels and descriptions the provider sets itself,
+  also in a German interface, and a form error appears as its code, for example
+  `invalid_album_uris`.
 
 ## Roadmap: Community Catalog (2.11 and later)
 

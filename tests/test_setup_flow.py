@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from dataclasses import replace
 from typing import Any, cast
 from unittest.mock import MagicMock
 
@@ -19,6 +21,8 @@ from album_audiobooks.constants import (
 )
 from album_audiobooks.setup_flow import SETUP_ENTRIES, run_setup
 from music_assistant.models.setup_flow import SetupFlowContext, SetupFlowError, SetupSession
+from tests import REPOSITORY
+from tests.fakes import api_serialization
 
 Submission = dict[str, ConfigValueType]
 
@@ -157,3 +161,31 @@ async def test_finish_setup_flow_error_reprompts_with_base_error() -> None:
 
     assert [call["errors"] for call in session.form_calls] == [None, {"base": "reload_failed"}]
     assert session.finish_calls == [submitted, submitted]
+
+
+@pytest.mark.parametrize("locale", ["en", "de"])
+async def test_form_shows_the_strings_json_texts_on_2_10_14(locale: str) -> None:
+    """The served form carries the English texts although 2.10.14 never loads strings.json."""
+    strings = json.loads((REPOSITORY / DOMAIN / "strings.json").read_text(encoding="utf-8"))
+    submitted: Submission = {
+        CONF_PLAYLIST_NAME: DEFAULT_PLAYLIST_NAME,
+        CONF_ALBUM_URIS: DEFAULT_ALBUM_URIS,
+        CONF_SOURCE_PROVIDER: DEFAULT_SOURCE_PROVIDER,
+    }
+    session = ScriptedSession([submitted])
+    await _run(session)
+
+    async with api_serialization(locale):
+        # SetupSession._prepare_entries stamps the owner before the step is served.
+        served = [
+            replace(entry, translation_owner=f"provider.{DOMAIN}").to_dict()
+            for entry in session.form_calls[0]["entries"]
+        ]
+    assert [(entry["key"], entry["label"], entry["description"]) for entry in served] == [
+        (
+            key,
+            strings["config_entries"][key]["label"],
+            strings["config_entries"][key]["description"],
+        )
+        for key in (CONF_PLAYLIST_NAME, CONF_ALBUM_URIS, CONF_SOURCE_PROVIDER)
+    ]
