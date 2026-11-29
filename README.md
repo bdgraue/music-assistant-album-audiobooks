@@ -1,0 +1,165 @@
+# Album Audiobooks for Music Assistant
+
+Streaming services publish many audiobooks and audio dramas as ordinary music albums. In Music
+Assistant such an album plays as a queue of songs: it is missing from the Audiobooks view and from
+Continue Listening, has no chapters, and its position is lost as soon as something else plays.
+
+Album Audiobooks is a Music Assistant music provider that turns albums you mark into native
+audiobooks. It needs no change to Music Assistant itself and installs no Python packages.
+
+## Features
+
+- Marked albums appear under Audiobooks and in Continue Listening, with one progress bar for the
+  whole book and one chapter per track.
+- Works with albums from any music source connected to Music Assistant (Tidal, Spotify, Qobuz,
+  Apple Music, Deezer, local files). Each track is decoded by Music Assistant through its own
+  source account and handed to the player as one continuous stream. No audio is written to disk.
+- Resume overlap: when you continue a book, playback starts a few seconds before the point where
+  you stopped, either a fixed amount or depending on how long the pause was, optionally snapped
+  to the start of a chapter. Pausing again inside that overlap does not move your saved position
+  backwards.
+- Track lengths are measured while tracks play to their end. Once the measured lengths move the
+  book's total or a chapter boundary by a whole second, the provider corrects the library entry
+  the next time you pause or stop.
+- Several instances, one per listener, each with its own playlist, settings and saved progress.
+
+## Marking albums
+
+Two ways, which can be combined:
+
+- **Playlist.** Put one track of each album (or the whole album) into a Music Assistant playlist,
+  by default named `Hörbücher`. The name is matched without regard to case; if several playlists
+  share it, a playlist of Music Assistant's built-in provider wins. Instead of a name you can enter
+  a playlist URI such as `tidal--abc123://playlist/12345`.
+- **Album URIs.** List album URIs directly, separated by commas or line breaks, for example
+  `tidal--abc123://album/12345` or `library://album/42`.
+
+Adding or removing an album in a Music Assistant playlist, or creating, renaming or deleting the
+playlist, requests a sync of the audiobooks about two seconds later; if a sync is already running,
+one more follows when it is done. A playlist that does not exist yet, or is empty, is not an error: the instance
+simply has no audiobooks until you create or fill it.
+
+## Installation (Docker, including Synology)
+
+The provider runs today on Music Assistant 2.10.14, the current `latest` image, by mounting the
+`album_audiobooks` folder of this repository into the server's provider directory.
+
+Test on a disposable container on your computer first, then on the NAS. A minimal service
+definition:
+
+```yaml
+services:
+  music-assistant:
+    image: ghcr.io/music-assistant/server:latest
+    restart: unless-stopped
+    volumes:
+      - ./data:/data
+      - ./album_audiobooks:/app/venv/lib/python3.14/site-packages/music_assistant/providers/album_audiobooks:ro
+```
+
+On a Synology NAS, add the second volume line to the `compose.yaml` of your existing Music
+Assistant container and keep the rest of your service definition as it is. Copy the
+`album_audiobooks` folder next to the `compose.yaml` and recreate the container.
+
+The mount is read-only: the provider never writes into its own folder. Its state lives in Music
+Assistant's data directory (`/data` in the container), in
+`/data/album_audiobooks/<instance id>.json`, so it survives image updates.
+
+The mount path contains the Python version of the image. If a future `latest` image moves to a
+newer Python (for example 3.15), Music Assistant starts without this provider; changing
+`python3.14` in the mount path brings it back with all saved progress.
+
+## Setup and settings
+
+Add the provider under Settings → Providers. The setup asks for the **source bindings**:
+
+| Setting | Meaning |
+|---|---|
+| Audiobook playlist | Playlist name or URI whose albums become audiobooks (default `Hörbücher`). Leave empty to use album URIs only. |
+| Album URIs | Album URIs to include directly. Invalid URIs are rejected in the form. |
+| Source provider instance ID | Optional. Resolve albums only through this provider instance, for example one of several Tidal accounts. |
+
+To change them later, use **Reconfigure** on the provider. Music Assistant then reloads the
+provider, and its audiobooks are synced again shortly after the reload.
+
+The **runtime settings** are on the provider's options page (**Configure**). Changes take effect on
+the next resume without a reload:
+
+| Setting | Default | Range | Meaning |
+|---|---|---|---|
+| Resume rewind mode | Adaptive | Off, Fixed, Adaptive | How far playback goes back when you continue a book. |
+| Fixed rewind overlap | 10 s | 0–60 s | Used in Fixed mode. |
+| Short / medium / long pause rewind (advanced) | 3 / 10 / 20 s | 0–30 / 0–60 / 0–120 s | Used in Adaptive mode for pauses under 2 minutes, under 1 hour, and of 1 hour or more. |
+| Snap to chapter start | On | | Moves the resume point to a chapter start when it lies close to one. Unavailable in Off mode. |
+| Chapter snap window (advanced) | 5 s | 0–30 s | How close to a chapter start the resume point has to be for snapping. |
+
+With the mode set to Off, playback continues at the second where you stopped and no chapter
+snapping happens.
+
+## Households with several listeners
+
+Give every listener an instance of their own:
+
+1. Create one Album Audiobooks instance per listener, each bound to its own playlist name
+   (for example `Hörbücher Max` and `Hörbücher Lena`) instead of everyone sharing `Hörbücher`.
+2. In Music Assistant's user management, restrict **every** listening account, including an
+   administrator who also listens, to their own Album Audiobooks instance: the user's provider
+   filter lists that one Album Audiobooks instance and none of the others. For a user without a
+   provider filter, Music Assistant reports playback to every instance that holds the book and
+   takes the resume point from whichever instance answers first, so progress mixes between
+   listeners.
+
+Each instance keeps its own catalog and its own state file. If two instances contain the very same
+album, Music Assistant merges them into one library entry that carries both instances. Saved
+progress and the resume point stay separate per user. Library fields such as favorite, edited
+metadata, duration and chapters belong to that shared entry and are the same for both users;
+this is how Music Assistant treats any item available from more than one source.
+
+## Behaviour of Music Assistant 2.10.14 worth knowing
+
+- **Resume overlap applies when playback is started on the book**: from Continue Listening, the
+  play button of the audiobook, or Home Assistant's `music_assistant.play_media`.
+- **Choosing a chapter** in the chapter list skips the resume calculation. Music Assistant
+  subtracts 500 ms from the chapter start and rounds down to whole seconds, so playback begins
+  one second before the chapter.
+- **Pressing play on a player whose queue is still parked on the book** continues from the
+  position the queue remembered and does not ask this provider; the resume overlap does not
+  apply. Start the book again from Continue Listening or the audiobook view to get it.
+- **Gaps between tracks:** before each track the provider asks the source for fresh stream
+  details. If no audio arrives for 20 seconds (`STREAM_STALL_TIMEOUT`), Music Assistant ends the
+  stream with a "source stalled" error. The provider itself never skips a track that fails.
+- **Playlist edits made in a streaming app** (for example in the Tidal app) send no event to Music
+  Assistant. They reach this provider with its next library sync, which Music Assistant schedules
+  every 12 hours by default, or when you start a sync by hand.
+- **A source that is offline at startup** does not remove books: the sync is postponed, nothing is
+  deleted from the library, and the provider syncs again as soon as the missing provider is
+  loaded.
+- **Search** only looks at this instance's own audiobooks. It never searches a streaming
+  service's catalog.
+
+## Roadmap: Community Catalog (2.11 and later)
+
+The repository follows the layout of `music-assistant/community-provider-template`, and CI runs
+the community catalog's provider check. The playlist access already supports both the 2.10.14 and
+the current development interface. Before a release is submitted to
+`music-assistant/community-catalog`, the provider will be tested end to end on Music Assistant
+2.11. A possible later addition is an "Add to Album Audiobooks" action on albums, next to the
+playlist workflow.
+
+## Development
+
+```bash
+uv sync
+uv run ruff check --no-fix .
+uv run ruff format --check .
+uv run mypy
+uv run codespell
+uv run pytest
+```
+
+The development environment pins Music Assistant 2.10.14 so tests run against the server code the
+provider targets.
+
+## License
+
+Apache-2.0, see [LICENSE](LICENSE).
