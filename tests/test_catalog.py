@@ -319,6 +319,13 @@ def test_get_exact_music_provider_prevents_sibling_fallback() -> None:
     resolved_husband = get_exact_music_provider(mass.as_mass(), "tidal--husband")
     assert cast("object", resolved_husband) is husband
 
+    # Unloading provider and album_audiobooks self-instance must always be rejected.
+    husband.unloading = True
+    assert get_exact_music_provider(mass.as_mass(), "tidal--husband") is None
+    self_prov = FakeUpstreamProvider(mass, f"{DOMAIN}--1", DOMAIN, is_streaming_provider=False)
+    mass.register_provider(self_prov)
+    assert get_exact_music_provider(mass.as_mass(), f"{DOMAIN}--1") is None
+
 
 async def test_discover_verifies_playlist_provider_before_and_after_iteration() -> None:
     """Missing playlist provider before or mid-iteration sets ``deferred_reason``."""
@@ -574,6 +581,44 @@ async def test_timeline_uses_get_album_tracks_unified_rounding_and_can_seek_flag
         await load_book_timeline(mass.as_mass(), book_id, state)
 
 
+async def test_timeline_can_seek_trailing_and_single_zero_and_recursive_guard(
+    tmp_path: Path,
+) -> None:
+    """Final 0 ms track remains seekable; single 0 ms is unseekable; self-ID fails hard."""
+    album = _make_album("alb-edge", "tidal--wife", "Edge Book")
+
+    # Final 0 ms track keeps can_seek=True when preceding tracks and total_duration_s are > 0.
+    trailing_zero_tracks = [
+        _with_order(_make_track("tz1", "tidal--wife", "Teil 1", duration=10), 1, 1),
+        _with_order(_make_track("tz2", "tidal--wife", "Teil 2", duration=5), 1, 2),
+        _with_order(_make_track("tz3", "tidal--wife", "Epilog", duration=0), 1, 3),
+    ]
+    trailing_zero_timeline = build_timeline_from_tracks(
+        "tidal--wife", "alb-tz", album, trailing_zero_tracks, {}
+    )
+    assert trailing_zero_timeline.chapter_starts_s == [0, 10, 15]
+    assert trailing_zero_timeline.total_duration_s == 15
+    assert trailing_zero_timeline.can_seek is True
+
+    # Single 0 ms track yields can_seek=False.
+    single_zero_timeline = build_timeline_from_tracks(
+        "tidal--wife",
+        "alb-sz",
+        album,
+        [_with_order(_make_track("sz1", "tidal--wife", "Empty", duration=0), 1, 1)],
+        {},
+    )
+    assert single_zero_timeline.total_duration_s == 0
+    assert single_zero_timeline.can_seek is False
+
+    # Removed/unloaded self-instance book_id raises MediaNotFoundError (not SourceUnavailableError).
+    mass = FakeMass()
+    state = StateStore(tmp_path / "state.json")
+    await state.load()
+    with pytest.raises(MediaNotFoundError, match="recursive"):
+        await load_book_timeline(mass.as_mass(), f"{DOMAIN}--old~1", state)
+
+
 async def test_build_audiobook_metadata_unique_mapping_and_null_playlog_fields(
     tmp_path: Path,
 ) -> None:
@@ -786,3 +831,136 @@ async def test_fakes_config_streams_and_poisoned_albums_tracks() -> None:
 
     merged = await mass.music.albums.tracks("alb-1", "tidal--1")
     assert merged[0].provider == "foreign--account"
+
+
+async def test_discover_ignores_self_playlist_uri_and_blocks_hydration_sibling_fallback() -> None:
+    """Self-playlist URIs are ignored and offline track/album hydration defers without fallback."""
+    mass = FakeMass()
+    builtin = FakeUpstreamProvider(mass, "builtin", "builtin", is_streaming_provider=False)
+    wife = FakeUpstreamProvider(
+        mass, "tidal--wife", "tidal", is_streaming_provider=True, available=False
+    )
+    husband = FakeUpstreamProvider(
+        mass, "tidal--husband", "tidal", is_streaming_provider=True, available=True
+    )
+    husband.tracks["trk-unhydrated"] = _make_track(
+        "trk-unhydrated",
+        "tidal--husband",
+        "Wrong Husband Track",
+        album=_make_album("alb-h", "tidal--husband", "Wrong Husband Album"),
+    )
+    husband.albums["alb-item"] = _make_album("alb-item", "tidal--husband", "Wrong Husband Album")
+    mass.register_provider(builtin)
+    mass.register_provider(wife)
+    mass.register_provider(husband)
+
+    # Self-playlist URI and library playlist solely mapped to DOMAIN must both be ignored cleanly.
+    mass.music.playlists.library_playlists = [
+        Playlist(
+            item_id="20",
+            provider="library",
+            name="Hörbücher",
+            provider_mappings={_mapping("pl-b", "builtin", "builtin")},
+        ),
+        Playlist(
+            item_id="99",
+            provider="library",
+            name="Self Library Playlist",
+            provider_mappings={_mapping("pl-s", DOMAIN, f"{DOMAIN}--1")},
+        ),
+    ]
+    for self_pl_uri in (f"{DOMAIN}--1://playlist/pl-self", "library://playlist/99"):
+        res_self_pl = await discover_source_albums(
+            mass.as_mass(),
+            playlist_name=self_pl_uri,
+            album_uris_raw="",
+            source_provider_filter="",
+        )
+        assert res_self_pl == DiscoveryResult(
+            albums=[],
+            playlist_library_uri=None,
+            playlist_provider_mappings=(),
+            deferred_reason=None,
+            skipped_items=[],
+        )
+
+    # Builtin playlist with unhydrated Track(album=None, provider="tidal--wife")
+    # and Track(album=ItemMapping(provider="tidal--wife")) must defer without falling back.
+    mass.music.playlists.playlist_items[("builtin", "pl-b")] = [
+        _make_track("trk-unhydrated", "tidal--wife", "Ch 1", album=None),
+        _make_track(
+            "trk-mapping",
+            "builtin",
+            "Ch 2",
+            album=ItemMapping(
+                item_id="alb-item",
+                provider="tidal--wife",
+                name="Wife Album",
+                media_type=MediaType.ALBUM,
+            ),
+        ),
+    ]
+
+    res = await discover_source_albums(
+        mass.as_mass(),
+        playlist_name="Hörbücher",
+        album_uris_raw="",
+        source_provider_filter="",
+    )
+    assert res.albums == []
+    assert res.skipped_items == []
+    assert res.deferred_reason is not None
+    assert "tidal--wife" in res.deferred_reason
+    assert mass.music.tracks.get_calls == []
+    assert mass.music.albums.get_calls == []
+
+
+async def test_discover_preserves_canonical_priority_when_higher_priority_source_offline() -> None:
+    """Offline higher-priority mapping defers instead of flipping canonical book_id to fallback."""
+    mass = FakeMass()
+    builtin = FakeUpstreamProvider(mass, "builtin", "builtin", is_streaming_provider=False)
+    fs = FakeUpstreamProvider(
+        mass,
+        "filesystem_local--1",
+        "filesystem_local",
+        is_streaming_provider=False,
+        available=False,
+    )
+    tidal = FakeUpstreamProvider(
+        mass, "tidal--1", "tidal", is_streaming_provider=True, available=True
+    )
+    mass.register_provider(builtin)
+    mass.register_provider(fs)
+    mass.register_provider(tidal)
+
+    lib_album = _make_album(
+        "42",
+        "library",
+        "Dual Source Book",
+        mappings={
+            _mapping("tidal-42", "tidal", "tidal--1", available=True, in_library=True),
+            _mapping("fs-42", "filesystem_local", "filesystem_local--1", available=True),
+        },
+    )
+    mass.music.albums.library_albums.append(lib_album)
+    mass.music.playlists.library_playlists = [
+        Playlist(
+            item_id="1",
+            provider="library",
+            name="Hörbücher",
+            provider_mappings={_mapping("pl-b", "builtin", "builtin")},
+        )
+    ]
+    mass.music.playlists.playlist_items[("builtin", "pl-b")] = [
+        _make_track("trk-1", "tidal--1", "Part 1", album=lib_album)
+    ]
+
+    res = await discover_source_albums(
+        mass.as_mass(),
+        playlist_name="Hörbücher",
+        album_uris_raw="",
+        source_provider_filter="",
+    )
+    assert res.albums == []
+    assert res.deferred_reason is not None
+    assert "filesystem_local--1" in res.deferred_reason

@@ -6,11 +6,11 @@ import hashlib
 import inspect
 import json
 import logging
-from collections.abc import AsyncGenerator, AsyncIterable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import aclosing
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Final, Protocol, TypeVar, cast
 
 from music_assistant_models.enums import MediaType, ProviderType
 from music_assistant_models.errors import (
@@ -43,6 +43,29 @@ if TYPE_CHECKING:
 
 LOGGER: Final = logging.getLogger(__name__)
 _PLAYLIST_PAGE_LIMIT: Final = 500
+_ItemT_co = TypeVar("_ItemT_co", covariant=True)
+
+
+class _MediaItemGetter(Protocol[_ItemT_co]):
+    """Protocol for MA controller ``get(..., allow_update_metadata=...)`` methods."""
+
+    def __call__(
+        self,
+        item_id: str,
+        provider_instance_id_or_domain: str,
+        *,
+        allow_update_metadata: bool = ...,
+    ) -> Awaitable[_ItemT_co]:
+        """Fetch an item by provider/library ID."""
+
+
+@dataclass(slots=True)
+class _DiscoveryContext:
+    """Mutable accumulator shared across playlist and URI discovery helpers."""
+
+    mass: MusicAssistant
+    deferred_reasons: list[str]
+    skipped_items: list[tuple[str | None, Exception]]
 
 
 class SourceUnavailableError(Exception):
@@ -128,7 +151,7 @@ def parse_book_id(book_id: str) -> tuple[str, str]:
 
 def _is_self_provider(mass: MusicAssistant, instance_or_domain: str) -> bool:
     """Return whether ``instance_or_domain`` refers to this provider domain."""
-    if instance_or_domain == DOMAIN:
+    if instance_or_domain == DOMAIN or instance_or_domain.startswith(f"{DOMAIN}--"):
         return True
     provider = mass.get_provider(instance_or_domain, return_unavailable=True)
     return (
@@ -187,7 +210,7 @@ def get_exact_music_provider(mass: MusicAssistant, instance_id: str) -> MusicPro
     :param mass: Music Assistant core instance.
     :param instance_id: Exact provider instance identifier.
     """
-    if not instance_id:
+    if not instance_id or _is_self_provider(mass, instance_id):
         return None
     # return_unavailable=True prevents MusicAssistant.get_provider() from silently falling back
     # to another streaming account when the requested instance is offline.
@@ -195,6 +218,7 @@ def get_exact_music_provider(mass: MusicAssistant, instance_id: str) -> MusicPro
     if (
         provider is None
         or getattr(provider, "type", None) != ProviderType.MUSIC
+        or getattr(provider, "domain", None) == DOMAIN
         or getattr(provider, "instance_id", None) != instance_id
         or not getattr(provider, "available", False)
         or getattr(provider, "unloading", False)
@@ -321,7 +345,6 @@ def build_timeline_from_tracks(
     """
     sorted_tracks = sort_album_tracks(tracks)
     durations_ms = compute_track_durations_ms(sorted_tracks, measured_durations_ms)
-    can_seek = bool(sorted_tracks) and all(duration_ms > 0 for duration_ms in durations_ms)
 
     cumulative_ms = 0
     specs: list[TrackPlaybackSpec] = []
@@ -354,6 +377,13 @@ def build_timeline_from_tracks(
         chapter_starts_s.append(start_s)
 
     total_duration_s = round(cumulative_ms / 1000)
+    # Only preceding tracks need known durations for all chapter start offsets to be valid;
+    # the final track's end falls at total_duration_s even when its catalog duration is 0.
+    can_seek = (
+        len(sorted_tracks) > 0
+        and all(duration_ms > 0 for duration_ms in durations_ms[:-1])
+        and total_duration_s > 0
+    )
     library_signature = _compute_library_signature(total_duration_s, chapters)
     return BookTimeline(
         source_instance=source_instance,
@@ -504,13 +534,53 @@ async def build_audiobook(
 
 
 def _is_provider_available(mass: MusicAssistant, instance_or_domain: str) -> bool:
-    """Check whether an exact instance ID (or domain fallback for share URIs) is available."""
+    """Check whether an exact instance ID (or MusicProvider domain for share URIs) is available."""
+    if not instance_or_domain or _is_self_provider(mass, instance_or_domain):
+        return False
     provider = mass.get_provider(instance_or_domain, return_unavailable=True)
     if provider is None:
         return False
     if provider.instance_id == instance_or_domain:
         return get_exact_music_provider(mass, instance_or_domain) is not None
-    return mass.get_provider(instance_or_domain) is not None
+    return any(
+        getattr(prov, "type", None) == ProviderType.MUSIC
+        and getattr(prov, "domain", None) == instance_or_domain
+        and getattr(prov, "domain", None) != DOMAIN
+        and getattr(prov, "available", False)
+        and not getattr(prov, "unloading", False)
+        for prov in mass.get_providers()
+    )
+
+
+def _is_self_only_playlist(mass: MusicAssistant, playlist: Playlist) -> bool:
+    """Return whether all provider mappings on ``playlist`` belong to ``album_audiobooks``."""
+    return bool(playlist.provider_mappings) and all(
+        m.provider_domain == DOMAIN or _is_self_provider(mass, m.provider_instance)
+        for m in playlist.provider_mappings
+    )
+
+
+async def _get_item_guarded[ItemT](
+    ctx: _DiscoveryContext,
+    getter: _MediaItemGetter[ItemT],
+    item_id: str,
+    provider_id: str,
+    *,
+    error_uri: str | None,
+) -> ItemT | None:
+    """Fetch a media item with ``allow_update_metadata=False`` and exact provider checks."""
+    if _is_self_provider(ctx.mass, provider_id):
+        return None
+    if provider_id != "library" and not _is_provider_available(ctx.mass, provider_id):
+        ctx.deferred_reasons.append(f"source provider {provider_id!r} is unavailable")
+        return None
+    try:
+        return await getter(item_id, provider_id, allow_update_metadata=False)
+    except ProviderUnavailableError as err:
+        ctx.deferred_reasons.append(str(err))
+    except MusicAssistantError as err:
+        ctx.skipped_items.append((error_uri, err))
+    return None
 
 
 def _select_playlist_provider_instance(playlist: Playlist) -> str | None:
@@ -546,36 +616,33 @@ def _playlist_rank(
     )
 
 
-async def _find_playlist_by_uri(
-    mass: MusicAssistant,
-    playlist_uri: str,
-    deferred_reasons: list[str],
-    skipped_items: list[tuple[str | None, Exception]],
-) -> Playlist | None:
+async def _find_playlist_by_uri(ctx: _DiscoveryContext, playlist_uri: str) -> Playlist | None:
     """Resolve an explicit playlist URI without refreshing metadata."""
     try:
         media_type, provider_id, item_id = await parse_uri(playlist_uri)
     except MusicAssistantError as err:
-        skipped_items.append((playlist_uri, err))
+        ctx.skipped_items.append((playlist_uri, err))
         return None
     if media_type != MediaType.PLAYLIST:
-        skipped_items.append(
+        ctx.skipped_items.append(
             (
                 playlist_uri,
                 ValueError(f"Expected playlist URI, got {media_type.value}: {playlist_uri!r}"),
             )
         )
         return None
-    if provider_id != "library" and not _is_provider_available(mass, provider_id):
-        deferred_reasons.append(f"playlist provider {provider_id!r} is unavailable")
+    if _is_self_provider(ctx.mass, provider_id):
         return None
-    try:
-        return await mass.music.playlists.get(item_id, provider_id, allow_update_metadata=False)
-    except ProviderUnavailableError as err:
-        deferred_reasons.append(str(err))
-    except MusicAssistantError as err:
-        skipped_items.append((playlist_uri, err))
-    return None
+    playlist = await _get_item_guarded(
+        ctx,
+        ctx.mass.music.playlists.get,
+        item_id,
+        provider_id,
+        error_uri=playlist_uri,
+    )
+    if playlist is not None and _is_self_only_playlist(ctx.mass, playlist):
+        return None
+    return playlist
 
 
 async def _find_playlist_by_name(mass: MusicAssistant, playlist_name: str) -> Playlist | None:
@@ -593,9 +660,7 @@ async def _find_playlist_by_name(mass: MusicAssistant, playlist_name: str) -> Pl
         for playlist in page:
             if playlist.name.strip().casefold() != target_fold:
                 continue
-            if playlist.provider_mappings and all(
-                m.provider_domain == DOMAIN for m in playlist.provider_mappings
-            ):
+            if _is_self_only_playlist(mass, playlist):
                 continue
             matches.append(playlist)
         if len(page) < _PLAYLIST_PAGE_LIMIT:
@@ -605,77 +670,52 @@ async def _find_playlist_by_name(mass: MusicAssistant, playlist_name: str) -> Pl
     return min(matches, key=_playlist_rank) if matches else None
 
 
-async def _find_target_playlist(
-    mass: MusicAssistant,
-    playlist_name: str,
-    deferred_reasons: list[str],
-    skipped_items: list[tuple[str | None, Exception]],
-) -> Playlist | None:
+async def _find_target_playlist(ctx: _DiscoveryContext, playlist_name: str) -> Playlist | None:
     """Resolve the configured audiobook playlist by URI or case-insensitive library name."""
     if not playlist_name:
         return None
     if "://" in playlist_name:
-        return await _find_playlist_by_uri(mass, playlist_name, deferred_reasons, skipped_items)
-    return await _find_playlist_by_name(mass, playlist_name)
+        return await _find_playlist_by_uri(ctx, playlist_name)
+    return await _find_playlist_by_name(ctx.mass, playlist_name)
 
 
-async def _hydrate_playlist_track(
-    mass: MusicAssistant,
-    track: Track,
-    deferred_reasons: list[str],
-    skipped_items: list[tuple[str | None, Exception]],
-) -> Track | None:
+async def _hydrate_playlist_track(ctx: _DiscoveryContext, track: Track) -> Track | None:
     """Fetch full ``Track`` metadata when a playlist item omitted its ``album`` field."""
     if track.album is not None:
         return track
-    if _is_self_provider(mass, track.provider):
-        return None
-    try:
-        return await mass.music.tracks.get(
-            track.item_id,
-            track.provider,
-            allow_update_metadata=False,
-        )
-    except ProviderUnavailableError as err:
-        deferred_reasons.append(str(err))
-    except MusicAssistantError as err:
-        skipped_items.append((track.uri, err))
-    return None
+    return await _get_item_guarded(
+        ctx,
+        ctx.mass.music.tracks.get,
+        track.item_id,
+        track.provider,
+        error_uri=track.uri,
+    )
 
 
-async def _resolve_playlist_track_album(
-    mass: MusicAssistant,
-    track: Track,
-    deferred_reasons: list[str],
-    skipped_items: list[tuple[str | None, Exception]],
-) -> Album | None:
+async def _resolve_playlist_track_album(ctx: _DiscoveryContext, track: Track) -> Album | None:
     """Resolve a playlist track to its full ``Album`` without refreshing metadata."""
-    resolved_track = await _hydrate_playlist_track(mass, track, deferred_reasons, skipped_items)
+    resolved_track = await _hydrate_playlist_track(ctx, track)
     if resolved_track is None:
         return None
 
     album_ref = resolved_track.album
     if album_ref is None:
-        skipped_items.append(
+        ctx.skipped_items.append(
             (track.uri, MediaNotFoundError(f"Track {track.uri!r} has no associated album"))
         )
         return None
-    if _is_self_provider(mass, album_ref.provider):
+    if _is_self_provider(ctx.mass, album_ref.provider):
         return None
     if isinstance(album_ref, Album) and album_ref.provider_mappings:
         return album_ref
 
-    try:
-        return await mass.music.albums.get(
-            album_ref.item_id,
-            album_ref.provider,
-            allow_update_metadata=False,
-        )
-    except ProviderUnavailableError as err:
-        deferred_reasons.append(str(err))
-    except MusicAssistantError as err:
-        skipped_items.append((track.uri, err))
-    return None
+    return await _get_item_guarded(
+        ctx,
+        ctx.mass.music.albums.get,
+        album_ref.item_id,
+        album_ref.provider,
+        error_uri=track.uri,
+    )
 
 
 def _resolve_album_canonical_source(
@@ -723,11 +763,12 @@ def _resolve_album_canonical_source(
             return None
         candidates = filtered
 
+    # Rank by static mapping metadata before checking runtime provider availability so a
+    # higher-priority source temporarily offline at startup cannot flip canonical book_id.
     ordered = sorted(
         candidates,
         key=lambda mapping: (
-            get_exact_music_provider(mass, mapping.provider_instance) is None,
-            not mapping.available,
+            0 if mapping.available else 1,
             -mapping.priority,
             mapping.provider_instance,
             mapping.item_id,
@@ -764,17 +805,18 @@ def _check_expected_providers(
 
 
 async def _collect_playlist_albums(
-    mass: MusicAssistant,
+    ctx: _DiscoveryContext,
     playlist: Playlist,
-    deferred_reasons: list[str],
-    skipped_items: list[tuple[str | None, Exception]],
     *,
     force_refresh: bool,
 ) -> list[Album]:
     """Iterate ``playlist`` tracks while verifying its owning provider before and after."""
     playlist_provider_id = _select_playlist_provider_instance(playlist)
-    if playlist_provider_id is None or get_exact_music_provider(mass, playlist_provider_id) is None:
-        deferred_reasons.append(
+    if (
+        playlist_provider_id is None
+        or get_exact_music_provider(ctx.mass, playlist_provider_id) is None
+    ):
+        ctx.deferred_reasons.append(
             f"playlist provider {playlist_provider_id or playlist.provider!r} is unavailable"
         )
         return []
@@ -782,58 +824,48 @@ async def _collect_playlist_albums(
     albums: list[Album] = []
     try:
         async for item in iter_playlist_tracks(
-            mass,
+            ctx.mass,
             playlist.item_id,
             playlist.provider,
             force_refresh=force_refresh,
         ):
             if not isinstance(item, Track) or item.media_type != MediaType.TRACK:
                 continue
-            album = await _resolve_playlist_track_album(mass, item, deferred_reasons, skipped_items)
+            album = await _resolve_playlist_track_album(ctx, item)
             if album is not None:
                 albums.append(album)
     except ProviderUnavailableError as err:
-        deferred_reasons.append(str(err))
+        ctx.deferred_reasons.append(str(err))
     finally:
         # Re-check after iteration because MA silently stops yielding on mid-stream outages.
-        if get_exact_music_provider(mass, playlist_provider_id) is None:
-            deferred_reasons.append(
+        if get_exact_music_provider(ctx.mass, playlist_provider_id) is None:
+            ctx.deferred_reasons.append(
                 f"playlist provider {playlist_provider_id!r} became unavailable"
             )
     return albums
 
 
 async def _collect_explicit_uri_albums(
-    mass: MusicAssistant,
+    ctx: _DiscoveryContext,
     album_uris_raw: str,
-    deferred_reasons: list[str],
-    skipped_items: list[tuple[str | None, Exception]],
 ) -> list[Album]:
     """Parse and resolve explicit album URIs without refreshing metadata."""
     albums: list[Album] = []
     for token in _split_uri_tokens(album_uris_raw):
         try:
-            parsed_entries = await parse_album_uri_list(mass, token)
+            parsed_entries = await parse_album_uri_list(ctx.mass, token)
         except ValueError as err:
-            skipped_items.append((token, err))
+            ctx.skipped_items.append((token, err))
             continue
         for uri_provider, uri_album_id in parsed_entries:
-            if uri_provider != "library" and not _is_provider_available(mass, uri_provider):
-                deferred_reasons.append(
-                    f"explicit album URI provider {uri_provider!r} is unavailable"
-                )
-                continue
-            try:
-                album = await mass.music.albums.get(
-                    uri_album_id,
-                    uri_provider,
-                    allow_update_metadata=False,
-                )
-            except ProviderUnavailableError as err:
-                deferred_reasons.append(str(err))
-            except MusicAssistantError as err:
-                skipped_items.append((token, err))
-            else:
+            album = await _get_item_guarded(
+                ctx,
+                ctx.mass.music.albums.get,
+                uri_album_id,
+                uri_provider,
+                error_uri=token,
+            )
+            if album is not None:
                 albums.append(album)
     return albums
 
@@ -862,19 +894,16 @@ async def discover_source_albums(  # noqa: PLR0913
     normalized_album_uris = str(album_uris_raw or "").strip()
     normalized_source_filter = str(source_provider_filter or "").strip()
 
-    deferred_reasons: list[str] = []
-    skipped_items: list[tuple[str | None, Exception]] = []
+    ctx = _DiscoveryContext(mass=mass, deferred_reasons=[], skipped_items=[])
     discovered_albums: list[Album] = []
     playlist_library_uri: str | None = None
     playlist_provider_mappings: tuple[tuple[str, str], ...] = ()
 
     _check_expected_providers(
-        mass, known_source_instances, normalized_source_filter, deferred_reasons
+        mass, known_source_instances, normalized_source_filter, ctx.deferred_reasons
     )
 
-    playlist = await _find_target_playlist(
-        mass, normalized_playlist, deferred_reasons, skipped_items
-    )
+    playlist = await _find_target_playlist(ctx, normalized_playlist)
     if playlist is not None:
         if playlist.provider == "library":
             playlist_library_uri = playlist.uri
@@ -883,20 +912,14 @@ async def discover_source_albums(  # noqa: PLR0913
         ) or ((playlist.provider, playlist.item_id),)
         discovered_albums.extend(
             await _collect_playlist_albums(
-                mass,
+                ctx,
                 playlist,
-                deferred_reasons,
-                skipped_items,
                 force_refresh=force_refresh_playlist,
             )
         )
 
     if normalized_album_uris:
-        discovered_albums.extend(
-            await _collect_explicit_uri_albums(
-                mass, normalized_album_uris, deferred_reasons, skipped_items
-            )
-        )
+        discovered_albums.extend(await _collect_explicit_uri_albums(ctx, normalized_album_uris))
 
     resolved: list[ResolvedSourceAlbum] = []
     seen_keys: set[tuple[str, str]] = set()
@@ -905,7 +928,7 @@ async def discover_source_albums(  # noqa: PLR0913
             mass,
             album,
             normalized_source_filter,
-            deferred_reasons,
+            ctx.deferred_reasons,
         )
         if canonical is None or canonical in seen_keys:
             continue
@@ -919,11 +942,13 @@ async def discover_source_albums(  # noqa: PLR0913
             )
         )
 
-    deferred_reason = "; ".join(dict.fromkeys(deferred_reasons)) if deferred_reasons else None
+    deferred_reason = (
+        "; ".join(dict.fromkeys(ctx.deferred_reasons)) if ctx.deferred_reasons else None
+    )
     return DiscoveryResult(
         albums=resolved,
         playlist_library_uri=playlist_library_uri,
         playlist_provider_mappings=playlist_provider_mappings,
         deferred_reason=deferred_reason,
-        skipped_items=skipped_items,
+        skipped_items=ctx.skipped_items,
     )
