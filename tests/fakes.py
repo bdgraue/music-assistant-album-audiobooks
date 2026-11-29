@@ -13,6 +13,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import patch
 
+from music_assistant_models.auth import Scope
 from music_assistant_models.background_task import BackgroundTask
 from music_assistant_models.config_entries import ConfigValueType, ProviderConfig
 from music_assistant_models.enums import (
@@ -46,6 +47,10 @@ from music_assistant.constants import (
     PlaylistPlayableItem,
 )
 from music_assistant.controllers.translations import TranslationController
+from music_assistant.controllers.webserver.helpers.auth_middleware import (
+    get_current_user,
+    has_scope,
+)
 from music_assistant.models.music_provider import SYNC_RUN_STATE, MusicProvider, SyncRunState
 
 if TYPE_CHECKING:
@@ -426,14 +431,31 @@ class FakeUpstreamProvider:
         )
 
 
-def _select_mapping_id(playlist: Playlist) -> tuple[str, str]:
-    """Mirror ``MediaControllerBase._select_provider_id`` deterministic ranking."""
+def _session_provider_filter() -> list[str] | None:
+    """Return the provider filter of the session user, as ``get_current_user`` resolves it."""
+    user = get_current_user()
+    return user.provider_filter if user and user.provider_filter else None
+
+
+def _select_mapping_id(mass: FakeMass, playlist: Playlist) -> tuple[str, str]:
+    """Mirror ``MediaControllerBase._select_provider_id`` including the session user's filter."""
     if not playlist.provider_mappings:
         raise MediaNotFoundError(f"Playlist {playlist.item_id} has no provider mappings")
     ordered = sorted(
         playlist.provider_mappings,
         key=lambda m: (not m.available, -m.priority, m.provider_instance, m.item_id),
     )
+    if user_filter := _session_provider_filter():
+        for wanted_type in (ProviderType.MUSIC, ProviderType.PLUGIN):
+            for mapping in ordered:
+                provider = mass.get_provider(mapping.provider_instance)
+                if provider is None or provider.type != wanted_type:
+                    continue
+                if wanted_type == ProviderType.PLUGIN or mapping.provider_instance in user_filter:
+                    return (mapping.provider_instance, mapping.item_id)
+        for mapping in ordered:
+            if mapping.provider_instance in user_filter:
+                return (mapping.provider_instance, mapping.item_id)
     chosen = ordered[0]
     return (chosen.provider_instance, chosen.item_id)
 
@@ -447,6 +469,7 @@ class _FakePlaylistsBase:
         self.library_playlists: list[Playlist] = []
         self.playlist_items: dict[tuple[str, str], list[PlaylistPlayableItem]] = {}
         self.library_items_calls: list[tuple[int, int]] = []
+        self.library_query_pages: list[tuple[int, int]] = []
         self.get_calls: list[tuple[str, str, bool]] = []
         self.tracks_calls: list[tuple[str, str, bool]] = []
         self.on_yield_track: Callable[[int, PlaylistPlayableItem], None] | None = None
@@ -457,10 +480,39 @@ class _FakePlaylistsBase:
         offset: int = 0,
         **kwargs: Any,
     ) -> list[Playlist]:
-        """Return a paginated slice of library playlists."""
+        """
+        Return a paginated slice of library playlists the session user may see.
+
+        ``library_items`` applies ``_ensure_provider_filter`` for every user with a provider
+        filter, administrators included: the user's instances plus every non-music provider.
+        """
         _ = kwargs
         self.library_items_calls.append((limit, offset))
-        return list(self.library_playlists[offset : offset + limit])
+        playlists = self.library_playlists
+        if user_filter := _session_provider_filter():
+            allowed = {
+                *user_filter,
+                *(p.instance_id for p in self.mass.providers if p.type != ProviderType.MUSIC),
+            }
+            playlists = [
+                playlist
+                for playlist in playlists
+                if any(m.provider_instance in allowed for m in playlist.provider_mappings)
+            ]
+        return list(playlists[offset : offset + limit])
+
+    async def iter_library_items(self, **kwargs: Any) -> AsyncGenerator[Playlist]:
+        """Yield full library playlists without any user filter, 500 per database page."""
+        assert not kwargs
+        limit, offset = 500, 0
+        while True:
+            self.library_query_pages.append((limit, offset))
+            page = self.library_playlists[offset : offset + limit]
+            for playlist in page:
+                yield playlist
+            if len(page) < limit:
+                break
+            offset += limit
 
     async def get(
         self,
@@ -501,7 +553,7 @@ class _FakePlaylistsBase:
         prov_item_id = item_id
         if prov_id == "library":
             playlist = await self.get(item_id, "library", allow_update_metadata=False)
-            prov_id, prov_item_id = _select_mapping_id(playlist)
+            prov_id, prov_item_id = _select_mapping_id(self.mass, playlist)
 
         # MA 2.10.14 playlists.py:500 looks up provider WITHOUT return_unavailable=True
         # and silently returns [] if provider is unavailable.
@@ -1105,7 +1157,18 @@ class FakeMass:
         return None
 
     def get_providers(self) -> list[Provider | FakeUpstreamProvider]:
-        """Return all registered provider instances."""
+        """Return the providers, hiding music providers outside a non-admin user's filter."""
+        user = get_current_user()
+        user_filter = user.provider_filter if user and not has_scope(user, Scope.ALL) else None
+        return [
+            prov
+            for prov in self._providers.values()
+            if not user_filter or prov.instance_id in user_filter or prov.type != ProviderType.MUSIC
+        ]
+
+    @property
+    def providers(self) -> list[Provider | FakeUpstreamProvider]:
+        """Return all registered provider instances without any user filter."""
         return list(self._providers.values())
 
     def subscribe(

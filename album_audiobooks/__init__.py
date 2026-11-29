@@ -747,9 +747,11 @@ class AlbumAudiobooksProvider(MusicProvider):
         self.mass.create_task(self._start_resync, task_id=self._resync_task_id)
 
     def _available_music_instances(self) -> frozenset[str]:
+        # mass.providers: get_providers() applies the provider filter of the session user,
+        # which an event callback inherits from the request that caused the event.
         return frozenset(
             provider.instance_id
-            for provider in self.mass.get_providers()
+            for provider in self.mass.providers
             if provider.type == ProviderType.MUSIC
             and provider.domain != DOMAIN
             and provider.available

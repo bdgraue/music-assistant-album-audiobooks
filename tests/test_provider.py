@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
+from music_assistant_models.auth import User, UserRole
 from music_assistant_models.config_entries import ConfigValueType, ProviderConfig
 from music_assistant_models.enums import (
     ConfigEntryType,
@@ -59,6 +60,7 @@ from album_audiobooks.constants import (
     SETUP_CONFIG_KEYS,
 )
 from music_assistant.constants import CONF_LOG_LEVEL, DEFAULT_PROVIDER_CONFIG_ENTRIES
+from music_assistant.controllers.webserver.helpers.auth_middleware import current_user
 from tests import REPOSITORY
 from tests.fakes import FakeMass, FakeUpstreamProvider, api_serialization
 
@@ -949,6 +951,36 @@ async def test_removed_source_no_longer_holds_back_deletions(
     mass.unregister_provider("tidal--b")
     deferred = await mass.music.run_sync(provider)
     assert deferred.run_state.incomplete_media_types == {MediaType.AUDIOBOOK}
+    await _unload(world, provider)
+
+
+@pytest.mark.parametrize("role", [UserRole.ADMIN, UserRole.USER])
+async def test_sync_and_retry_ignore_the_provider_filter_of_the_session_user(
+    tmp_path: Path, role: UserRole
+) -> None:
+    """A sync or retry started by a listener whose filter lists only their instance keeps books."""
+    world = _world(tmp_path)
+    mass = world.mass
+    _add_playlist(world, "1", "Hörbücher", "pl-1")
+    book_id = _add_album(world, "alb", "Die Känguru-Chroniken", [60])
+    provider = await _create_provider(world)
+    # MA hands the user of the request on to the sync task and to event callbacks.
+    token = current_user.set(
+        User(user_id="max", username="max", role=role, provider_filter=[provider.instance_id])
+    )
+    try:
+        synced = await mass.music.run_sync(provider)
+        assert [item.item_id for item in synced.items] == [book_id]
+        assert synced.run_state.incomplete_media_types == set()
+
+        world.tidal.available = False
+        deferred = await mass.music.run_sync(provider)
+        assert deferred.run_state.incomplete_media_types == {MediaType.AUDIOBOOK}
+        world.tidal.available = True
+        await _providers_updated(world)
+        _only_timer(world)
+    finally:
+        current_user.reset(token)
     await _unload(world, provider)
 
 

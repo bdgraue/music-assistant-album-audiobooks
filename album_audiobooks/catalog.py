@@ -43,7 +43,6 @@ if TYPE_CHECKING:
     from music_assistant.models.music_provider import MusicProvider
 
 LOGGER: Final = logging.getLogger(__name__)
-_PLAYLIST_PAGE_LIMIT: Final = 500
 _ItemT_co = TypeVar("_ItemT_co", covariant=True)
 
 
@@ -235,11 +234,11 @@ def get_exact_music_provider(mass: MusicAssistant, instance_id: str) -> MusicPro
     provider = mass.get_provider(instance_id, return_unavailable=True)
     if (
         provider is None
-        or getattr(provider, "type", None) != ProviderType.MUSIC
-        or getattr(provider, "domain", None) == DOMAIN
-        or getattr(provider, "instance_id", None) != instance_id
-        or not getattr(provider, "available", False)
-        or getattr(provider, "unloading", False)
+        or provider.type != ProviderType.MUSIC
+        or provider.domain == DOMAIN
+        or provider.instance_id != instance_id
+        or not provider.available
+        or provider.unloading
     ):
         return None
     return cast("MusicProvider", provider)
@@ -590,13 +589,15 @@ def _is_provider_available(mass: MusicAssistant, instance_or_domain: str) -> boo
         return False
     if provider.instance_id == instance_or_domain:
         return get_exact_music_provider(mass, instance_or_domain) is not None
+    # mass.providers, not get_providers(): that hides the music providers outside the
+    # provider filter of the session user (mass.py), which a sync started by that user inherits.
     return any(
-        getattr(prov, "type", None) == ProviderType.MUSIC
-        and getattr(prov, "domain", None) == instance_or_domain
-        and getattr(prov, "domain", None) != DOMAIN
-        and getattr(prov, "available", False)
-        and not getattr(prov, "unloading", False)
-        for prov in mass.get_providers()
+        prov.type == ProviderType.MUSIC
+        and prov.domain == instance_or_domain
+        and prov.domain != DOMAIN
+        and prov.available
+        and not prov.unloading
+        for prov in mass.providers
     )
 
 
@@ -636,17 +637,19 @@ async def _get_item_guarded[ItemT](
     return None
 
 
-def _select_playlist_provider_instance(playlist: Playlist) -> str | None:
-    """Select the provider instance that owns ``playlist`` using MA ranking rules."""
+def _select_playlist_source(playlist: Playlist) -> tuple[str, str] | None:
+    """Select the ``(provider_instance, item_id)`` to read ``playlist`` from by MA ranking."""
     if playlist.provider != "library":
-        return playlist.provider
+        return (playlist.provider, playlist.item_id)
     if not playlist.provider_mappings:
         return None
+    # The ranking of _select_provider_id without its preference for the session user's
+    # provider filter, which playlists.tracks(..., "library") would apply.
     ordered = sorted(
         playlist.provider_mappings,
         key=lambda m: (not m.available, -m.priority, m.provider_instance, m.item_id),
     )
-    return ordered[0].provider_instance
+    return (ordered[0].provider_instance, ordered[0].item_id)
 
 
 def _playlist_rank(
@@ -699,26 +702,18 @@ async def _find_playlist_by_uri(ctx: _DiscoveryContext, playlist_uri: str) -> Pl
 
 
 async def _find_playlist_by_name(mass: MusicAssistant, playlist_name: str) -> Playlist | None:
-    """Paginate all library playlists and select the best case-insensitive match."""
+    """Search all library playlists and select the best case-insensitive match."""
     target_fold = playlist_name.casefold()
     matches: list[Playlist] = []
-    offset = 0
-    while True:
-        page = await mass.music.playlists.library_items(
-            limit=_PLAYLIST_PAGE_LIMIT,
-            offset=offset,
-        )
-        if not page:
-            break
-        for playlist in page:
-            if playlist.name.strip().casefold() != target_fold:
-                continue
-            if _is_self_only_playlist(mass, playlist):
-                continue
-            matches.append(playlist)
-        if len(page) < _PLAYLIST_PAGE_LIMIT:
-            break
-        offset += _PLAYLIST_PAGE_LIMIT
+    # library_items applies the provider filter of the session user, which MA hands on to a
+    # sync started by that user; iter_library_items reads every library playlist, unfiltered
+    # and as full Playlist objects (2.10.14 controllers/music/media/base.py).
+    async for playlist in mass.music.playlists.iter_library_items():
+        if playlist.name.strip().casefold() != target_fold:
+            continue
+        if _is_self_only_playlist(mass, playlist):
+            continue
+        matches.append(playlist)
 
     return min(matches, key=_playlist_rank) if matches else None
 
@@ -920,22 +915,20 @@ async def _collect_playlist_albums(
     force_refresh: bool,
 ) -> list[Album]:
     """Iterate ``playlist`` tracks while verifying its owning provider before and after."""
-    playlist_provider_id = _select_playlist_provider_instance(playlist)
-    if (
-        playlist_provider_id is None
-        or get_exact_music_provider(ctx.mass, playlist_provider_id) is None
-    ):
+    source = _select_playlist_source(playlist)
+    if source is None or get_exact_music_provider(ctx.mass, source[0]) is None:
         ctx.deferred_reasons.append(
-            f"playlist provider {playlist_provider_id or playlist.provider!r} is unavailable"
+            f"playlist provider {source[0] if source else playlist.provider!r} is unavailable"
         )
         return []
+    playlist_provider_id, playlist_item_id = source
 
     albums: list[Album] = []
     try:
         async for item in iter_playlist_tracks(
             ctx.mass,
-            playlist.item_id,
-            playlist.provider,
+            playlist_item_id,
+            playlist_provider_id,
             force_refresh=force_refresh,
         ):
             if not isinstance(item, Track) or item.media_type != MediaType.TRACK:

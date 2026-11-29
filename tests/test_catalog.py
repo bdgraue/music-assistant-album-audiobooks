@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import cast
 
 import pytest
+from music_assistant_models.auth import User, UserRole
 from music_assistant_models.enums import ImageType, MediaType
 from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.media_items import (
@@ -45,6 +46,7 @@ from album_audiobooks.catalog import (
 )
 from album_audiobooks.constants import DOMAIN, PCM_FORMAT
 from album_audiobooks.state import StateStore
+from music_assistant.controllers.webserver.helpers.auth_middleware import current_user
 from tests.fakes import (
     FakeDevPlaylistsController,
     FakeListPlaylistsController,
@@ -167,7 +169,8 @@ async def test_playlist_discovery_paginates_and_prefers_builtin_mapping() -> Non
         source_provider_filter="",
     )
 
-    assert mass.music.playlists.library_items_calls == [(500, 0), (500, 500)]
+    assert mass.music.playlists.library_query_pages == [(500, 0), (500, 500)]
+    assert mass.music.playlists.library_items_calls == []
     assert result == DiscoveryResult(
         albums=[
             ResolvedSourceAlbum(
@@ -1025,6 +1028,55 @@ async def test_timeline_takes_track_ids_of_the_exact_source_from_library_rows(
         build_timeline_from_tracks(
             "filesystem_local--fs1", "Kling/Buch", fs1.albums["Kling/Buch"], rows, {}
         )
+
+
+async def test_discovery_reads_the_same_playlist_and_sources_for_every_session_user() -> None:
+    """Neither the playlist mapping read nor a share URI's source depend on the user filter."""
+    mass = FakeMass()
+    builtin = FakeUpstreamProvider(mass, "builtin", "builtin", is_streaming_provider=False)
+    tidal = FakeUpstreamProvider(mass, "tidal--1", "tidal")
+    for provider in (builtin, tidal):
+        mass.register_provider(provider)
+    tidal.albums["alb-u"] = _make_album("alb-u", "tidal--1", "Per URI")
+    # A library playlist mapped on two providers; without a user MA reads the builtin one.
+    mass.music.playlists.library_playlists = [
+        Playlist(
+            item_id="1",
+            provider="library",
+            name="Hörbücher",
+            provider_mappings={
+                _mapping("pl-b", "builtin", "builtin"),
+                _mapping("pl-t", "tidal", "tidal--1"),
+            },
+        )
+    ]
+    mass.music.playlists.playlist_items[("builtin", "pl-b")] = [
+        _make_track("trk-b", "tidal--1", "B", album=_make_album("alb-b", "tidal--1", "Builtin"))
+    ]
+    mass.music.playlists.playlist_items[("tidal--1", "pl-t")] = [
+        _make_track("trk-t", "tidal--1", "T", album=_make_album("alb-t", "tidal--1", "Tidal"))
+    ]
+    expected = [
+        build_book_id("tidal--1", "alb-b"),
+        build_book_id("tidal--1", "alb-u"),
+    ]
+
+    for user_filter in ([], ["tidal--1"], ["builtin"]):
+        token = current_user.set(
+            User(user_id="u", username="u", role=UserRole.USER, provider_filter=user_filter)
+        )
+        try:
+            res = await discover_source_albums(
+                mass.as_mass(),
+                playlist_name="Hörbücher",
+                album_uris_raw="tidal://album/alb-u",
+                source_provider_filter="",
+            )
+        finally:
+            current_user.reset(token)
+        assert [album.book_id for album in res.albums] == expected, user_filter
+        assert res.deferred_reason is None
+    assert mass.music.playlists.library_items_calls == []
 
 
 async def test_entries_of_a_removed_source_are_skipped_and_of_an_offline_one_defer() -> None:
