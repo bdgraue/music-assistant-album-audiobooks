@@ -48,8 +48,9 @@ playlist entered as a URI keeps its audiobooks when it is renamed.
 
 ## Installation (Docker, including Synology)
 
-The provider runs today on Music Assistant 2.10.14, the current `latest` image, by mounting the
-`album_audiobooks` folder of this repository into the server's provider directory.
+The provider runs today on Music Assistant 2.10.14, the current `latest` image, and on the 2.11
+beta, by mounting the `album_audiobooks` folder of this repository into the server's provider
+directory.
 
 Test on a disposable container on your computer first, then on the NAS. A minimal service
 definition:
@@ -188,25 +189,34 @@ this is how Music Assistant treats any item available from more than one source.
 ## Tested with
 
 - Music Assistant 2.10.14, the `latest` image of 27 November 2026, in a local Docker container,
-  with a Snapcast player.
-- Local files through `filesystem_local`, with one instance that imports into the library and
-  one that does not. Tested were sync from a playlist and from album URIs, chapters, playback
-  across tracks, resume with rewind and chapter snapping, measuring and correcting track
-  lengths, reconfiguring, restarts, and two listeners with their own instance and provider
-  filter.
+  with a Snapcast player and local files through `filesystem_local`, with one instance that
+  imports into the library and one that does not. Tested were sync from a playlist and from
+  album URIs, chapters, playback across tracks, resume with rewind and chapter snapping,
+  measuring and correcting track lengths, reconfiguring, restarts, and two listeners with their
+  own instance and provider filter.
+- Music Assistant 2.11.0b12, a `beta` image, in a local Docker container, with a Snapcast player
+  and local files through `filesystem_local`. Tested were setup, sync from a playlist, chapters,
+  playback across a track change, pause and resume, a seek of more than 60 seconds, a book played
+  to its end, reconfiguring, and restarts. Two listeners and a source that is removed were not
+  repeated on 2.11.
+- Music Assistant 2.11.0b14, a `beta` image, on a Synology NAS, with Tidal and the web player.
+  Tested were sync of 15 albums from a Music Assistant playlist, starting two books, seeking,
+  streaming across track changes, and saving the position of both books. The runs were short.
 
-Streaming services (Tidal, Spotify, Qobuz, Apple Music, Deezer) are untested. Before relying on
-one, check with a real account: a book playing across a track change, a seek of more than
-60 seconds, resuming after a pause of more than five minutes, and two players at the same time.
+With Tidal, resuming after a pause of more than five minutes, two players at the same time and a
+book played to its end are untested. The other streaming services (Spotify, Qobuz, Apple Music,
+Deezer) are untested altogether. Before relying on one, check with a real account: a book
+playing across a track change, a seek of more than 60 seconds, resuming after a pause of more
+than five minutes, and two players at the same time.
 
 ## Roadmap: Community Catalog (2.11 and later)
 
 The repository follows the layout of `music-assistant/community-provider-template`, and CI runs
-the community catalog's provider check. The playlist access already supports both the 2.10.14 and
-the current development interface. Before a release is submitted to
-`music-assistant/community-catalog`, the provider will be tested end to end on Music Assistant
-2.11. A possible later addition is an "Add to Album Audiobooks" action on albums, next to the
-playlist workflow.
+the community catalog's provider check. The playlist access supports both the 2.10.14 and the
+2.11 interface. The community catalog exists from Music Assistant 2.11 on; a 2.10 server keeps
+using the mount described under Installation. The provider is not listed in
+`music-assistant/community-catalog` yet. A possible later addition is an "Add to Album
+Audiobooks" action on albums, next to the playlist workflow.
 
 ## Development
 
