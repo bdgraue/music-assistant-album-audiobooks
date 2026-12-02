@@ -12,7 +12,7 @@
   "config_entries": {
     "playlist_name": {
       "label": "Hörbuch-Playlist",
-      "description": "Name oder URI einer Music-Assistant-Playlist, deren Titel Alben als Hörbücher markieren (Standard: Hörbücher)."
+      "description": "Name oder URI einer Music-Assistant-Playlist, deren Titel Alben als Hörbücher markieren (Standard: Audiobooks)."
     },
     "album_uris": {
       "label": "Album-URIs",
