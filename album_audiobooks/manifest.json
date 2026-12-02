@@ -5,6 +5,7 @@
   "name": "Album Audiobooks",
   "description": "Expose selected streaming or local albums as native audiobooks with chapters and configurable resume overlap.",
   "codeowners": ["@bdgraue"],
+  "documentation": "https://github.com/bdgraue/music-assistant-album-audiobooks#readme",
   "provides": ["audiobook"],
   "requirements": [],
   "multi_instance": true

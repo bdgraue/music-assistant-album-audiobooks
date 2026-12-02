@@ -58,6 +58,15 @@ async def test_manifest_is_valid() -> None:
     assert manifest.codeowners
 
 
+async def test_manifest_links_the_readme_of_its_repository() -> None:
+    """The manifest names the README of this repository as the documentation of the provider."""
+    manifest = await ProviderManifest.parse(str(PROVIDER / "manifest.json"))
+    assert (
+        manifest.documentation
+        == "https://github.com/bdgraue/music-assistant-album-audiobooks#readme"
+    )
+
+
 async def test_manifest_audiobook_flags() -> None:
     """The manifest declares multi-instance audiobook support without third-party packages."""
     manifest = await ProviderManifest.parse(str(PROVIDER / "manifest.json"))
