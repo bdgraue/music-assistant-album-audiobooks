@@ -12,7 +12,7 @@
   "config_entries": {
     "playlist_name": {
       "label": "Audiobook playlist",
-      "description": "Name or URI of a Music Assistant playlist whose tracks mark albums to expose as audiobooks (default: Hörbücher)."
+      "description": "Name or URI of a Music Assistant playlist whose tracks mark albums to expose as audiobooks (default: Audiobooks)."
     },
     "album_uris": {
       "label": "Album URIs",

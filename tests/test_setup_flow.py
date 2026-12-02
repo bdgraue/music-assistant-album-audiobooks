@@ -90,6 +90,12 @@ def test_entries_cover_exactly_the_source_bindings() -> None:
     assert all(not entry.required for entry in SETUP_ENTRIES)
 
 
+def test_playlist_default_is_the_english_media_type_name() -> None:
+    """The playlist field defaults to the name Music Assistant gives the media type."""
+    entry = next(entry for entry in SETUP_ENTRIES if entry.key == CONF_PLAYLIST_NAME)
+    assert entry.default_value == "Audiobooks"
+
+
 async def test_initial_setup_defaults_and_empty_playlist_finishes() -> None:
     """A fresh setup offers the defaults and finishes with the submitted values."""
     submitted: Submission = {

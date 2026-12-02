@@ -29,7 +29,7 @@ audiobooks. It needs no change to Music Assistant itself and installs no Python 
 Two ways, which can be combined:
 
 - **Playlist.** Put one track of each album (or the whole album) into a Music Assistant playlist,
-  by default named `Hörbücher`. The name is matched without regard to case; if several playlists
+  by default named `Audiobooks`. The name is matched without regard to case; if several playlists
   share it, a playlist of Music Assistant's built-in provider wins. Instead of a name you can enter
   a playlist URI such as `tidal--abc123://playlist/12345`.
 - **Album URIs.** List album URIs directly, for example `tidal--abc123://album/12345` or
@@ -82,7 +82,7 @@ Add the provider under Settings → Providers. The setup asks for the **source b
 
 | Setting | Meaning |
 |---|---|
-| Audiobook playlist | Playlist name or URI whose albums become audiobooks (default `Hörbücher`). Leave empty to use album URIs only. |
+| Audiobook playlist | Playlist name or URI whose albums become audiobooks (default `Audiobooks`). Leave empty to use album URIs only. |
 | Album URIs | Album URIs to include directly. Invalid URIs are rejected in the form. |
 | Source provider instance ID | Optional. Resolve albums only through this provider instance, for example one of several Tidal accounts. |
 
@@ -108,7 +108,7 @@ snapping happens.
 Give every listener an instance of their own:
 
 1. Create one Album Audiobooks instance per listener, each bound to its own playlist name
-   (for example `Hörbücher Max` and `Hörbücher Lena`) instead of everyone sharing `Hörbücher`.
+   (for example `Audiobooks Max` and `Audiobooks Lena`) instead of everyone sharing `Audiobooks`.
 2. In Music Assistant's user management, restrict **every** listening account, including an
    administrator who also listens, to their own Album Audiobooks instance: of the Album
    Audiobooks instances, the user's provider filter lists only their own. It may also list the
