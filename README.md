@@ -12,7 +12,7 @@ audiobooks. It needs no change to Music Assistant itself and installs no Python 
 - Marked albums appear under Audiobooks and in Continue Listening, with one progress bar for the
   whole book and one chapter per track.
 - Takes its albums from the music sources connected to Music Assistant, such as local files or
-  a streaming service. Only local files have been tested so far; see
+  a streaming service. Local files and Tidal have been tested so far; see
   [Tested with](#tested-with). Each track is decoded by Music Assistant through its own source
   account and handed to the player as one continuous stream. No audio is written to disk.
 - Resume overlap: when you continue a book, playback starts a few seconds before the point where
