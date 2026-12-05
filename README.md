@@ -26,12 +26,17 @@ audiobooks. It needs no change to Music Assistant itself and installs no Python 
 
 ## Marking albums
 
+> **One Track** to rule them all, **One Track** to find them,\
+> **One Track** to bring them all, and in Music Assistant bind them.
+
 Two ways, which can be combined:
 
-- **Playlist.** Put one track of each album into a Music Assistant playlist,
-  by default named `Audiobooks`. The name is matched without regard to case; if several playlists
-  share it, a playlist of Music Assistant's built-in provider wins. Instead of a name you can enter
-  a playlist URI such as `tidal--abc123://playlist/12345`.
+- **Playlist.** Put **one track** of each album into the `Audiobooks` playlist in Music Assistant.
+  Track 1 of the edition you want is a good choice. Album Audiobooks uses that track to find the
+  album and shows the full book under **Audiobooks**, with one chapter per album track.
+  To use a different playlist, set its name or URI in [setup](#setup-and-settings).
+  Names are matched without regard to case. If several playlists share a name, a playlist of
+  Music Assistant's built-in provider wins.
 - **Album URIs.** List album URIs directly, for example `tidal--abc123://album/12345` or
   `library://album/42`. The setup form field is a single line, so separate several URIs with
   commas there. Line breaks are accepted as separators too, but only a value sent through Music
@@ -42,20 +47,32 @@ On Music Assistant servers with provider menu actions, open an album's **⋯** m
 Music Assistant library playlist configured for that provider instance. If any track from the
 album is already in that playlist, the action leaves it as it is.
 
-Adding or removing an album in a Music Assistant playlist, or creating, renaming or deleting the
-playlist, requests a sync of the audiobooks about two seconds later; if a sync is already running,
-one more follows when it is done. A playlist that does not exist yet, or is empty, is not an error: the instance
-simply has no audiobooks until you create or fill it.
+To remove a book from the playlist selection, remove all playlist tracks from that album.
+Music Assistant playlist changes request an audiobook sync about two seconds later. If a sync
+is already running, one more follows when it is done. A missing or empty playlist contributes
+no audiobooks. If you edit a playlist in a streaming app, see
+[when external playlist changes sync](#behaviour-of-music-assistant-21014-worth-knowing).
 
 Renaming a playlist that the instance finds by name is the same as deleting it: the sync that
 follows removes all its audiobooks, until you enter the new name under **Reconfigure**. A
 playlist entered as a URI keeps its audiobooks when it is renamed.
 
+## Installation (Marketplace)
+
+On Music Assistant 2.11, sign in as an administrator, open **Marketplace**, and enable the
+**Community catalog**. Find **Album Audiobooks** and install it. Then add it as a music source
+and select your playlist in [setup](#setup-and-settings).
+[Community catalog entry](https://github.com/music-assistant/community-catalog/blob/main/providers/album_audiobooks/provider.json)
+
+After installing from the Marketplace, update Album Audiobooks there. New releases appear after
+the [catalog checks for your server's channel](https://github.com/music-assistant/community-catalog#releasing-updates)
+pass.
+
 ## Installation (Docker, including Synology)
 
-The provider runs today on Music Assistant 2.10.14, the current `latest` image, and on the 2.11
-beta, by mounting the `album_audiobooks` folder of this repository into the server's provider
-directory.
+For Music Assistant 2.10, mount this repository's `album_audiobooks` folder into the server's
+provider directory. The example uses the `latest` image and assumes its Python path is
+`python3.14`. See [Tested with](#tested-with) for the versions tested with this setup.
 
 Test on a disposable container on your computer first, then on the NAS. A minimal service
 definition:
@@ -78,13 +95,12 @@ The mount is read-only: the provider never writes into its own folder. Its state
 Assistant's data directory (`/data` in the container), in
 `/data/album_audiobooks/<instance id>.json`, so it survives image updates.
 
-The mount path contains the Python version of the image. If a future `latest` image moves to a
-newer Python (for example 3.15), Music Assistant starts without this provider; changing
-`python3.14` in the mount path brings it back with all saved progress.
+If you change to an image with a different Python version, update the mount path to match.
+Keep the data directory and provider instance to retain saved progress.
 
 ## Setup and settings
 
-Add the provider under Settings → Providers. The setup asks for the **source bindings**:
+When you add **Album Audiobooks** as a music source, the setup asks which albums to include:
 
 | Setting | Meaning |
 |---|---|
@@ -213,13 +229,6 @@ book played to its end are untested. The other streaming services (Spotify, Qobu
 Deezer) are untested altogether. Before relying on one, check with a real account: a book
 playing across a track change, a seek of more than 60 seconds, resuming after a pause of more
 than five minutes, and two players at the same time.
-
-## Community Catalog (2.11 and later)
-
-On Music Assistant 2.11 and later, an administrator can enable the Community Catalog in the
-Marketplace and install or update **Album Audiobooks** there. New releases appear after the
-[catalog checks for your server's channel](https://github.com/music-assistant/community-catalog#releasing-updates)
-pass. Music Assistant 2.10 uses the Docker mount described under Installation.
 
 ## Development
 
