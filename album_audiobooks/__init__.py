@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import json
@@ -13,7 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final, override
 
 from music_assistant_models.background_task import BackgroundTask
-from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
+from music_assistant_models.config_entries import ConfigActionResult, ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import (
     ConfigEntryType,
     EventType,
@@ -23,6 +24,7 @@ from music_assistant_models.enums import (
     TaskStatus,
 )
 from music_assistant_models.errors import (
+    InvalidDataError,
     InvalidProviderID,
     InvalidProviderURI,
     MediaNotFoundError,
@@ -47,6 +49,7 @@ from .catalog import (
     BookTimeline,
     DiscoveryResult,
     SourceUnavailableError,
+    add_album_to_playlist,
     discover_source_albums,
     get_exact_music_provider,
     is_removed_provider,
@@ -286,6 +289,7 @@ class AlbumAudiobooksProvider(MusicProvider):
         self._playlist_library_uri: str | None = None
         self._playlist_mappings: frozenset[tuple[str, str]] = frozenset()
         self._force_refresh_playlist = False
+        self._add_album_lock = asyncio.Lock()
         self._pending_resync = False
         self._awaited_sync_task_ids: frozenset[str] = frozenset()
         self._retry_armed = False
@@ -311,6 +315,27 @@ class AlbumAudiobooksProvider(MusicProvider):
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return the runtime rewind options; source bindings belong to the setup flow."""
         return RUNTIME_CONFIG_ENTRIES
+
+    async def handle_menu_action(
+        self, action_id: str, uri: str, player_id: str | None
+    ) -> ConfigActionResult:
+        """Add the selected album to this instance's configured playlist."""
+        if action_id != "add_to_audiobooks":
+            raise InvalidDataError(f"Unknown Album Audiobooks menu action: {action_id}")
+        async with self._add_album_lock:
+            album, playlist, added = await add_album_to_playlist(
+                self.mass,
+                self._source_binding(CONF_PLAYLIST_NAME),
+                uri,
+                self._source_binding(CONF_SOURCE_PROVIDER),
+            )
+        return ConfigActionResult(
+            message=(
+                f"Added {album} to {playlist}." if added else f"{album} is already in {playlist}."
+            ),
+            translation_key="album_added" if added else "album_already_in_playlist",
+            translation_args=[album, playlist],
+        )
 
     @override
     async def update_config(self, config: ProviderConfig, changed_keys: set[str]) -> None:

@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Final, Protocol, TypeVar, cast
 
 from music_assistant_models.enums import MediaType, ProviderType
 from music_assistant_models.errors import (
+    InvalidDataError,
     MediaNotFoundError,
     MusicAssistantError,
     ProviderUnavailableError,
@@ -33,7 +34,7 @@ from music_assistant_models.media_items import (
 )
 
 from music_assistant.constants import CONF_PROVIDERS, PlaylistPlayableItem
-from music_assistant.helpers.uri import parse_uri
+from music_assistant.helpers.uri import create_uri, parse_uri
 
 from .constants import BOOK_ID_SEPARATOR, DOMAIN
 from .state import StateStore
@@ -729,6 +730,80 @@ async def _find_target_playlist(ctx: _DiscoveryContext, playlist_name: str) -> P
     if "://" in playlist_name:
         return await _find_playlist_by_uri(ctx, playlist_name)
     return await _find_playlist_by_name(ctx.mass, playlist_name)
+
+
+async def _editable_target_playlist(ctx: _DiscoveryContext, playlist_name: str) -> Playlist:
+    """Resolve the target and check that the caller can see the editable library playlist."""
+    playlist = await _find_target_playlist(ctx, playlist_name)
+    if ctx.deferred_reasons:
+        raise ProviderUnavailableError(ctx.deferred_reasons[0])
+    if playlist is None or playlist.provider != "library":
+        raise MediaNotFoundError(
+            "Set an existing Music Assistant library playlist under Audiobook playlist."
+        )
+    playlist = await ctx.mass.music.playlists.get(
+        playlist.item_id, "library", allow_update_metadata=False
+    )
+    if not playlist.is_editable or playlist.is_dynamic:
+        raise InvalidDataError(f"Playlist {playlist.name!r} is not editable.")
+    return playlist
+
+
+async def add_album_to_playlist(
+    mass: MusicAssistant, playlist_name: str, album_uri: str, source_filter: str
+) -> tuple[str, str, bool]:
+    """Mark one album on the configured playlist and return its name, playlist and add status."""
+    ctx = _DiscoveryContext(mass=mass, deferred_reasons=[], skipped_items=[])
+    playlist = await _editable_target_playlist(ctx, playlist_name)
+    media_type, provider_id, item_id = await parse_uri(album_uri)
+    if media_type != MediaType.ALBUM:
+        raise InvalidDataError("Choose this action from the album menu.")
+    album = await mass.music.albums.get(item_id, provider_id, allow_update_metadata=False)
+    canonical = _resolve_album_canonical_source(mass, album, source_filter, ctx.deferred_reasons)
+    if ctx.deferred_reasons:
+        raise ProviderUnavailableError(ctx.deferred_reasons[0])
+    if canonical is None:
+        raise MediaNotFoundError(f"{album.name!r} is not available on the configured source.")
+    source_instance, source_album_id = canonical
+    if not any(provider.instance_id == source_instance for provider in mass.music.providers):
+        raise ProviderUnavailableError("The album is not available on your music sources.")
+    if await _playlist_has_album(ctx, playlist, canonical, source_filter):
+        return album.name, playlist.name, False
+
+    source = get_exact_music_provider(mass, source_instance)
+    if source is None:
+        raise ProviderUnavailableError(f"Source provider {source_instance!r} is unavailable.")
+    tracks = await source.get_album_tracks(source_album_id)
+    first = next((t for t in tracks if t.track_number == 1 and t.disc_number in (0, 1)), None)
+    if first is None:
+        raise MediaNotFoundError(f"Track 1 of {album.name!r} is unavailable.")
+    track_uri = create_uri(
+        MediaType.TRACK, source_instance, source_track_id(first, source_instance)
+    )
+    await mass.music.playlists.add_playlist_track(playlist.item_id, track_uri)
+    if not await _playlist_has_album(ctx, playlist, canonical, source_filter):
+        raise MediaNotFoundError(f"Track 1 of {album.name!r} was not saved to {playlist.name!r}.")
+    return album.name, playlist.name, True
+
+
+async def _playlist_has_album(
+    ctx: _DiscoveryContext, playlist: Playlist, canonical: tuple[str, str], source_filter: str
+) -> bool:
+    """Check the current playlist with Music Assistant's caller access rules in force."""
+    async with aclosing(
+        iter_playlist_tracks(ctx.mass, playlist.item_id, "library", force_refresh=True)
+    ) as tracks:
+        async for track in tracks:
+            if not isinstance(track, Track):
+                continue
+            album = await _resolve_playlist_track_album(ctx, track)
+            if album is not None and canonical == _resolve_album_canonical_source(
+                ctx.mass, album, source_filter, ctx.deferred_reasons
+            ):
+                return True
+    if ctx.deferred_reasons:
+        raise ProviderUnavailableError(ctx.deferred_reasons[0])
+    return False
 
 
 async def _hydrate_playlist_track(ctx: _DiscoveryContext, track: Track) -> Track | None:

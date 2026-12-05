@@ -59,5 +59,12 @@
   "errors": {
     "invalid_album_uris": "Mindestens eine Album-URI ist ungültig. Gib gültige Music-Assistant-Album-URIs an (z. B. library://album/42 oder provider://album/123).",
     "reload_failed": "Album-Hörbücher konnte mit den geänderten Einstellungen nicht neu geladen werden."
+  },
+  "menu_actions": {
+    "add_to_audiobooks": { "label": "Zu Hörbüchern hinzufügen" }
+  },
+  "config_actions": {
+    "album_added": "{0} wurde zu {1} hinzugefügt.",
+    "album_already_in_playlist": "{0} ist bereits in {1}."
   }
 }

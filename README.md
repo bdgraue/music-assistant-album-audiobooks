@@ -28,7 +28,7 @@ audiobooks. It needs no change to Music Assistant itself and installs no Python 
 
 Two ways, which can be combined:
 
-- **Playlist.** Put one track of each album (or the whole album) into a Music Assistant playlist,
+- **Playlist.** Put one track of each album into a Music Assistant playlist,
   by default named `Audiobooks`. The name is matched without regard to case; if several playlists
   share it, a playlist of Music Assistant's built-in provider wins. Instead of a name you can enter
   a playlist URI such as `tidal--abc123://playlist/12345`.
@@ -36,6 +36,11 @@ Two ways, which can be combined:
   `library://album/42`. The setup form field is a single line, so separate several URIs with
   commas there. Line breaks are accepted as separators too, but only a value sent through Music
   Assistant's API can contain them.
+
+On Music Assistant servers with provider menu actions, open an album's **⋯** menu and choose
+**Album Audiobooks → Add to Audiobooks**. This adds track 1 from the first disc to the editable
+Music Assistant library playlist configured for that provider instance. If any track from the
+album is already in that playlist, the action leaves it as it is.
 
 Adding or removing an album in a Music Assistant playlist, or creating, renaming or deleting the
 playlist, requests a sync of the audiobooks about two seconds later; if a sync is already running,
@@ -209,14 +214,12 @@ Deezer) are untested altogether. Before relying on one, check with a real accoun
 playing across a track change, a seek of more than 60 seconds, resuming after a pause of more
 than five minutes, and two players at the same time.
 
-## Roadmap: Community Catalog (2.11 and later)
+## Community Catalog (2.11 and later)
 
-The repository follows the layout of `music-assistant/community-provider-template`, and CI runs
-the community catalog's provider check. The playlist access supports both the 2.10.14 and the
-2.11 interface. The community catalog exists from Music Assistant 2.11 on; a 2.10 server keeps
-using the mount described under Installation. The provider is not listed in
-`music-assistant/community-catalog` yet. A possible later addition is an "Add to Album
-Audiobooks" action on albums, next to the playlist workflow.
+On Music Assistant 2.11 and later, an administrator can enable the Community Catalog in the
+Marketplace and install or update **Album Audiobooks** there. New releases appear after the
+[catalog checks for your server's channel](https://github.com/music-assistant/community-catalog#releasing-updates)
+pass. Music Assistant 2.10 uses the Docker mount described under Installation.
 
 ## Development
 

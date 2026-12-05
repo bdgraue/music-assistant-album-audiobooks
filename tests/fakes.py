@@ -56,6 +56,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
     has_scope,
 )
+from music_assistant.helpers.uri import parse_uri
 from music_assistant.models.music_provider import SYNC_RUN_STATE, MusicProvider, SyncRunState
 
 if TYPE_CHECKING:
@@ -478,6 +479,14 @@ class _FakePlaylistsBase:
         self.get_calls: list[tuple[str, str, bool]] = []
         self.tracks_calls: list[tuple[str, str, bool]] = []
         self.on_yield_track: Callable[[int, PlaylistPlayableItem], None] | None = None
+
+    async def add_playlist_track(self, db_playlist_id: int | str, track_uri: str) -> None:
+        """Append a track through the library playlist and its provider mapping."""
+        playlist = await self.get(str(db_playlist_id), "library", allow_update_metadata=False)
+        media_type, provider, item_id = await parse_uri(track_uri)
+        assert media_type == MediaType.TRACK
+        track = await self.mass.music.tracks.get(item_id, provider)
+        self.playlist_items[_select_mapping_id(self.mass, playlist)].append(track)
 
     async def library_items(
         self,
@@ -956,6 +965,17 @@ class FakeMusicController:
         self.max_concurrent_tasks = 2
         self.other_running_tasks = 0
         self.start_sync_calls: list[tuple[list[MediaType] | None, list[str] | None]] = []
+
+    @property
+    def providers(self) -> list[Provider | FakeUpstreamProvider]:
+        """Return the music sources visible to the caller."""
+        allowed = _session_provider_filter()
+        return [
+            provider
+            for provider in self.mass.providers
+            if provider.type == ProviderType.MUSIC
+            and (allowed is None or provider.instance_id in allowed)
+        ]
 
     async def start_sync(
         self,

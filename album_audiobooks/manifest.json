@@ -8,5 +8,14 @@
   "documentation": "https://github.com/bdgraue/music-assistant-album-audiobooks#readme",
   "provides": ["audiobook"],
   "requirements": [],
-  "multi_instance": true
+  "multi_instance": true,
+  "menu_actions": [
+    {
+      "id": "add_to_audiobooks",
+      "label": "Add to Audiobooks",
+      "media_types": ["album"],
+      "scope": "library.write",
+      "icon": "mdi-book-plus-outline"
+    }
+  ]
 }
