@@ -59,5 +59,12 @@
   "errors": {
     "invalid_album_uris": "One or more album URIs are invalid. Enter valid Music Assistant album URIs (such as library://album/42 or provider://album/123).",
     "reload_failed": "Failed to reload Album Audiobooks with the updated settings."
+  },
+  "menu_actions": {
+    "add_to_audiobooks": { "label": "Add to Audiobooks" }
+  },
+  "config_actions": {
+    "album_added": "Added {0} to {1}.",
+    "album_already_in_playlist": "{0} is already in {1}."
   }
 }

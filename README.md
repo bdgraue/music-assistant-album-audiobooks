@@ -42,6 +42,11 @@ Two ways, which can be combined:
   commas there. Line breaks are accepted as separators too, but only a value sent through Music
   Assistant's API can contain them.
 
+On Music Assistant servers with provider menu actions, open an album's **⋯** menu and choose
+**Album Audiobooks → Add to Audiobooks**. This adds track 1 from the first disc to the editable
+Music Assistant library playlist configured for that provider instance. If any track from the
+album is already in that playlist, the action leaves it as it is.
+
 To remove a book from the playlist selection, remove all playlist tracks from that album.
 Music Assistant playlist changes request an audiobook sync about two seconds later. If a sync
 is already running, one more follows when it is done. A missing or empty playlist contributes
@@ -58,6 +63,10 @@ On Music Assistant 2.11, sign in as an administrator, open **Marketplace**, and 
 **Community catalog**. Find **Album Audiobooks** and install it. Then add it as a music source
 and select your playlist in [setup](#setup-and-settings).
 [Community catalog entry](https://github.com/music-assistant/community-catalog/blob/main/providers/album_audiobooks/provider.json)
+
+After installing from the Marketplace, update Album Audiobooks there. New releases appear after
+the [catalog checks for your server's channel](https://github.com/music-assistant/community-catalog#releasing-updates)
+pass.
 
 ## Installation (Docker, including Synology)
 
@@ -220,11 +229,6 @@ book played to its end are untested. The other streaming services (Spotify, Qobu
 Deezer) are untested altogether. Before relying on one, check with a real account: a book
 playing across a track change, a seek of more than 60 seconds, resuming after a pause of more
 than five minutes, and two players at the same time.
-
-## Roadmap
-
-A possible next step is an **Add to Audiobooks** action in the album menu. It would add one
-track to the playlist configured for that Album Audiobooks instance.
 
 ## Development
 

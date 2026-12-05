@@ -115,6 +115,7 @@ def _add_playlist(world: World, library_id: str, name: str, builtin_id: str) -> 
         item_id=library_id,
         provider="library",
         name=name,
+        is_editable=True,
         provider_mappings={_mapping(builtin_id, "builtin", "builtin")},
     )
     world.mass.music.playlists.library_playlists.append(playlist)
@@ -169,6 +170,58 @@ def _add_album(  # noqa: PLR0913
             tracks[0]
         )
     return f"{instance}~{album_id}"
+
+
+async def test_album_menu_adds_only_track_one_to_the_configured_playlist(tmp_path: Path) -> None:
+    """Add disc 1 track 1 once on concurrent requests and use the configured playlist URI."""
+    world = _world(tmp_path)
+    _add_playlist(world, "1", "Audiobooks", "pl-1")
+    _add_playlist(world, "2", "Hörbücher", "pl-2")
+    _add_album(world, "book", "Test Book", [45, 50], playlist_builtin_id=None)
+    tracks = world.tidal.album_tracks["book"]
+    tracks.reverse()
+    provider = await _create_provider(world, playlist_name="library://playlist/2")
+
+    first, second = await asyncio.gather(
+        provider.handle_menu_action("add_to_audiobooks", f"{TIDAL}://album/book", None),
+        provider.handle_menu_action("add_to_audiobooks", f"{TIDAL}://album/book", None),
+    )
+
+    assert first.translation_key == "album_added"
+    assert second.translation_key == "album_already_in_playlist"
+    assert world.mass.music.playlists.playlist_items[("builtin", "pl-1")] == []
+    assert world.mass.music.playlists.playlist_items[("builtin", "pl-2")] == [tracks[1]]
+
+
+async def test_album_menu_recognizes_an_album_marked_by_track_two(tmp_path: Path) -> None:
+    """Treat another track from the same album as its existing marker."""
+    world = _world(tmp_path)
+    _add_playlist(world, "1", "Hörbücher", "pl-1")
+    _add_album(world, "book", "Test Book", [45, 50], playlist_builtin_id=None)
+    track_two = world.tidal.album_tracks["book"][1]
+    track_two.album = ItemMapping.from_item(world.tidal.albums["book"])
+    playlist_tracks = world.mass.music.playlists.playlist_items[("builtin", "pl-1")]
+    playlist_tracks.append(track_two)
+    provider = await _create_provider(world)
+
+    result = await provider.handle_menu_action("add_to_audiobooks", f"{TIDAL}://album/book", None)
+
+    assert result.translation_key == "album_already_in_playlist"
+    assert playlist_tracks == [track_two]
+
+
+async def test_album_menu_reports_missing_first_track_without_writing(tmp_path: Path) -> None:
+    """Report a missing first track and leave the playlist empty."""
+    world = _world(tmp_path)
+    _add_playlist(world, "1", "Hörbücher", "pl-1")
+    _add_album(world, "book", "Test Book", [45, 50], playlist_builtin_id=None)
+    world.tidal.album_tracks["book"].pop(0)
+    provider = await _create_provider(world)
+
+    with pytest.raises(MediaNotFoundError, match="Track 1"):
+        await provider.handle_menu_action("add_to_audiobooks", f"{TIDAL}://album/book", None)
+
+    assert world.mass.music.playlists.playlist_items[("builtin", "pl-1")] == []
 
 
 async def _create_provider(
